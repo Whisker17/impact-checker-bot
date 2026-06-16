@@ -1,6 +1,6 @@
 # Pipeline 排查手册
 
-在 VPS 上排查 Counterpart Monitor 的运行情况。所有命令在项目根目录执行。
+在 VPS 上排查 Impact Checker Bot 的运行情况。所有命令在项目根目录执行。
 
 ## 前置
 

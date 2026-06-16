@@ -2,7 +2,7 @@ version: "3.8"
 services:
   monitor:
     build: .
-    container_name: counterpart-monitor
+    container_name: impact-checker-bot
     restart: unless-stopped
     env_file:
       - .env

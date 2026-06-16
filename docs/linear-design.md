@@ -886,7 +886,7 @@ Issue 10, Issue 15
 {
   "config": { "wide_screen_mode": true },
   "header": {
-    "title": { "tag": "plain_text", "content": "Counterpart Monitor · Daily Digest · 2026-06-05" },
+    "title": { "tag": "plain_text", "content": "Impact Checker Bot · Daily Digest · 2026-06-05" },
     "template": "blue"
   },
   "elements": [
@@ -1771,7 +1771,7 @@ Issue 18（错误处理完善，生产稳定性基础）
 ```js
 module.exports = {
   apps: [{
-    name: "counterpart-monitor",
+    name: "impact-checker-bot",
     script: "src/index.ts",
     interpreter: "bun",
     max_restarts: 10,
@@ -1798,7 +1798,7 @@ module.exports = {
 在项目 README 中添加 Deployment 章节：
 * 环境要求：Bun >= 1.x, git
 * 一键部署：`git clone && bun install && cp .env.production.example .env && pm2 start`
-* 更新：`git pull && bun install && pm2 restart counterpart-monitor`
+* 更新：`git pull && bun install && pm2 restart impact-checker-bot`
 
 #### 相关文件
 

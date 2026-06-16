@@ -1,6 +1,6 @@
-# Counterpart Monitor
+# Impact Checker Bot
 
-Counterpart Monitor is an engineering intelligence pipeline for tracking open-source projects. It collects recently merged GitHub pull requests, stores raw diffs, runs diff-aware LLM analysis, generates daily or weekly report cards, and dispatches them to Lark.
+Impact Checker Bot is an engineering intelligence pipeline for tracking open-source projects. It collects recently merged GitHub pull requests, stores raw diffs, runs diff-aware LLM analysis, generates daily or weekly report cards, and dispatches them to Lark.
 
 ## What It Does
 
@@ -60,8 +60,8 @@ Tracked projects live in `config/projects.json` (see [Project Subscription File]
 
 ```json
 {
-  "url": "https://github.com/vercel/next.js",
-  "tags": ["frontend", "framework", "react"]
+  "url": "https://github.com/ethereum/go-ethereum",
+  "tags": ["blockchain", "l1", "execution-client", "go"]
 }
 ```
 
@@ -78,12 +78,12 @@ The file must be a JSON array of project objects. Each entry requires `url`; `ta
 ```json
 [
   {
-    "url": "https://github.com/vercel/next.js",
-    "tags": ["frontend", "framework"],
-    "notes": "Primary frontend framework"
+    "url": "https://github.com/ethereum-optimism/op-geth",
+    "tags": ["blockchain", "l2", "execution-client", "op-stack", "go"],
+    "notes": "OP Stack Go execution client; upstream of mantle-xyz/op-geth"
   },
   {
-    "url": "https://github.com/oven-sh/bun"
+    "url": "https://github.com/bluealloy/revm"
   }
 ]
 ```
@@ -154,7 +154,9 @@ Start the app entrypoint:
 bun run dev
 ```
 
-This validates required environment variables, initializes SQLite, registers the pi-agent hello-world tool, and starts the scheduler. Daily, weekly, and monthly schedules are configured in `config/settings.json`.
+This validates required environment variables, initializes SQLite, starts the readiness heartbeat, and registers the scheduler. Daily, weekly, and monthly schedules are configured in `config/settings.json`.
+
+The daily and weekly crons run the full pipeline `collect → analyze → impact-check → report → dispatch`: they fetch the latest merged upstream PRs, analyze them, check whether each affects the latest downstream Mantle target code (cloning/syncing targets to their configured-branch tip), and fold the impact-check results into the report. The impact-check stage is a no-op when `impactCheck.enabled` is `false` in `config/settings.json` and self-governs its own budget/quota.
 
 The monthly cron runs `report → dispatch` only. It synthesizes the previous complete month from already-collected analyses and daily/weekly report digests instead of spending GitHub API quota and LLM budget on another collection pass.
 
@@ -253,28 +255,28 @@ The repository keeps runtime outputs out of git. Do not commit `.env`, database 
 
 ### Requirements
 
-- Bun >= 1.x
+- Docker + Docker Compose
 - git
-- pm2 (`npm install -g pm2`)
 
 ### Install
 
 ```bash
-git clone https://github.com/your-org/counterpart-monitor
-cd counterpart-monitor
-bun install
+git clone https://github.com/your-org/impact-checker-bot
+cd impact-checker-bot
 cp .env.production.example .env
 # Edit .env and fill in GITHUB_TOKEN, LLM_BASE_URL, LLM_API_KEY, LARK_WEBHOOK_URL
-pm2 start ecosystem.config.js
+docker compose up -d --build
 ```
 
 ### Update
 
+Deploys are pull-based on the server and ship whatever is on `origin/main`:
+
 ```bash
-git pull
-bun install
-pm2 restart counterpart-monitor
+./scripts/deploy.sh
 ```
+
+`deploy.sh` runs `git pull origin main`, rebuilds via `docker compose up -d --build`, and polls container health until ready. See the Release Process in `CLAUDE.md` for the full release/rollback flow.
 
 ### Health
 
@@ -282,7 +284,7 @@ After each pipeline run, `data/health.json` is updated with the last run timesta
 
 ```bash
 cat data/health.json
-pm2 logs counterpart-monitor
+docker compose logs --tail=200 -f monitor
 ```
 
 ## Current Milestone Status

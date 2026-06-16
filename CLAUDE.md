@@ -4,7 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Counterpart Monitor is an engineering intelligence agent that tracks open-source projects and produces opinionated directional analysis of their engineering activity. It reads merged PRs, performs diff-aware LLM analysis with intelligent truncation, and delivers layered reports (summary for strategy readers + technical details for engineers) to Lark.
+Impact Checker Bot is an engineering intelligence agent that tracks open-source projects and produces opinionated directional analysis of their engineering activity. It reads merged PRs, performs diff-aware LLM analysis with intelligent truncation, and delivers layered reports (summary for strategy readers + technical details for engineers) to Lark.
+
+It has two capabilities built on shared infrastructure (collector, analyzer, SQLite, Lark, config):
+1. **Report pipeline** — the daily/weekly/monthly engineering-intelligence digests (the original product; see Report Scope Contract below).
+2. **Impact checker** (`src/extensions/impact-checker/`) — given an *upstream* PR/commit (e.g. an Ethereum hardfork EIP), it judges whether and how that change affects a *downstream* Mantle target codebase (`fork_of` / `depends_on` / `protocol_dependency`) by cloning the target and reading it, then emits a Lark alert card for high-confidence high-severity findings. This is the current focus of active development; the long-term plan is to surface impact-check results inside the daily report.
 
 ## Tech Stack
 
@@ -18,6 +22,42 @@ Counterpart Monitor is an engineering intelligence agent that tracks open-source
 
 > code-review-graph deferred to post-MVP M3. See `docs/spark/2026-05-29-remove-crg-from-mvp-design.md`.
 
+## Commands
+
+There is no separate build step (Bun runs TS directly) and no lint command — typecheck is the lint gate.
+
+```bash
+bun install                       # install deps
+bun test                          # full suite (~770 tests)
+bun test src/extensions/impact-checker/checker.test.ts   # a single test file
+bun test -t "fork-gate"           # filter tests by name across the suite
+bunx tsc --noEmit                 # typecheck / lint gate
+bun run dev                       # start app: validate env, init SQLite, readiness heartbeat, scheduler
+```
+
+> `bunx tsc --noEmit` also walks the cloned upstream repos under `data/mantle-repos/` (gitignored runtime data) and floods output with errors from their `.js` files. Filter to project code: `bunx tsc --noEmit 2>&1 | grep -E '^src/|^scripts/'` — empty means clean.
+
+CLI (operational tasks — report send/redispatch, db status, budget, impact-check requeue):
+
+```bash
+bun run cli -- <command> [options]    # e.g. bun run cli -- report send daily --date 2026-06-09
+```
+
+Manual report pipeline E2E (collect → analyze → report → dispatch, against real services):
+
+```bash
+bun run src/e2e-run.ts --mode daily|weekly|monthly|all [--no-dispatch]
+```
+
+Impact-check tooling (driven by `references/tests/*.json`, not the CLI):
+
+```bash
+bun run scripts/glamsterdam-align.ts        # replay regression EIPs, compare verdict vs human eval (no Lark)
+bun run scripts/glamsterdam-e2e.ts [--send]  # full impact-check e2e; --send POSTs real Lark cards
+```
+
+Prompt labs (A/B report prompts against stored digests, no Lark/no prod mutation): `bun run prompt:daily|prompt:weekly|prompt:monthly`.
+
 ## Architecture
 
 Four-stage sequential pipeline: **GitHub Collector → Analyzer → Report Generator → Lark Dispatcher**. Stages communicate via SQLite (status columns: `pending`/`complete`/`failed`), not direct function calls. This makes the pipeline resumable and debuggable.
@@ -30,21 +70,39 @@ pi-agent's extension system is designed for LLM tool registration and lifecycle 
 
 ```
 src/
-├── index.ts                    # Entry point, pi-agent setup
-├── config/                     # Project registry + settings
-├── extensions/                 # pi-agent extensions (LLM analysis only)
+├── index.ts                    # Entry point: validate env, init SQLite, readiness heartbeat, register scheduler
+├── config/                     # Project registry + settings (projects.json, mantle-config.json, settings.json)
+├── cli/                        # Operational CLI (report send, db status, budget, impact-check requeue)
+├── extensions/                 # LLM-using modules (each owns its own AI-SDK client)
 │   ├── github-collector/       # Octokit PR fetching + diff storage
 │   ├── analyzer/               # Diff-aware LLM reviewer (diff-truncator, context, significance)
-│   ├── report-generator/       # Daily/weekly report assembly
+│   ├── report-generator/       # Daily/weekly/monthly report assembly
+│   ├── impact-checker/         # Upstream→downstream impact judgment (see subsystem section)
 │   └── lark-dispatcher/        # Lark webhook delivery
 ├── pipeline/                   # Pipeline runner + stages
 │   └── stages/
 ├── storage/                    # SQLite schema, migrations, db setup
 ├── scheduler/                  # croner-based scheduling
 └── utils/                      # Shared utilities (retry, rate-limiter, budget-tracker)
-data/                           # SQLite db + diffs + analysis-inputs (gitignored)
+data/                           # SQLite db + diffs + analysis-inputs + mantle-repos clones (gitignored)
 config/                         # JSON config files
 ```
+
+### Impact checker subsystem (`src/extensions/impact-checker/`)
+
+This subsystem judges whether an upstream change affects a downstream Mantle target. It is the part most likely to need cross-file reading to understand.
+
+- **Config** lives in `config/mantle-config.json`: `mantleTargets` (downstream repos to clone, with `repoUrl`/`branch`/`architectureNotes`) and `counterpartRelationships` (`source` upstream repo → `targets`, with a `relationship` of `fork_of` / `depends_on` / `protocol_dependency` / `manual`). `manual` is config-only and never enqueued.
+- **Queue/gate** (`index.ts`): `shouldEnqueue` / `upsertImpactChecks` / `processQueue` / `getPendingQueue` feed off the analyzer's output (`significance`, `downstream_impact_hint`) — i.e. the collector+analyzer are the impact-checker's upstream. Has its own budget sub-cap (`impactCheck.monthlySubCap`) and a `maxAgeDays` expiry.
+- **Checker** (`checker.ts`) is two-phase per check: (1) an *agentic exploration* phase — `generateText` with `grep_repo` + `read_file` tools (`agent-tools.ts`) over the **cloned** target repo, bounded by `maxStepsPerCheck`; then (2) a *structured verdict* phase — `generateObject` producing `{affected, severity, confidence, summary, recommendedAction, ...}`.
+- **Clone management** (`clone-manager.ts`): `syncTarget` maintains shallow local clones under `data/mantle-repos/`, enforcing `maxCloneDiskGB`. Checks read real downstream source, not just the upstream diff.
+- **Two deterministic de-noise layers** that the checker uses to override/cap the LLM (both verified against real diffs — read their header comments):
+  - `fork-gate.ts` — caps a `fork_of` finding to `medium` (digest, no alert) when the upstream change is gated behind a not-yet-activated fork, **unless** a trusted stage-1 Mantle component operationally depends on it. Requires a trusted `Stage1CloneState` to establish a safe negative.
+  - `contract-drift.ts` — the "re-implementer" lens: detects when a downstream target keeps its own local mirror of an upstream contract/wire type that must be hand-synced (which the dependency-boundary model misses).
+- **Alert gating**: a finding becomes a 🚨 Lark alert card (`alert-card.ts`, Chinese via `translate.ts`) only when `affected === "yes" && confidence === "high" && severity ∈ {critical, high}`; everything else goes to a digest. `renderAlertCardZh` returns null for non-alerting verdicts.
+- **Evaluation**: `references/tests/glamsterdam-eip-regression.json` and `impact-check-cases.json` hold human-verdict regression sets; `scripts/glamsterdam-align.ts` replays them and reports alignment vs. human eval, `scripts/glamsterdam-e2e.ts` runs the full path including real Lark cards.
+
+> **Wiring**: the daily and weekly scheduled pipelines (`src/scheduler/cron.ts`, `FULL_PIPELINE_STAGES`) run `[collect, analyze, impact-check, report, dispatch]` — impact-check sits after `analyze` (it enqueues from fresh analyses) and before `report` (the daily report surfaces impact-check counts/alerts via `ctx.stageResults.get("impact-check")`). The stage is a no-op when `settings.impactCheck.enabled` is false and self-governs budget/quota/expiry, so it is safe in the scheduled run. The monthly cron is report-only and does not run impact checks. `src/e2e-run.ts` and `scripts/glamsterdam-*` run the same stage on demand (the scripts pin clones to historical commits for regression replay; the scheduled stage syncs targets to their latest configured-branch tip).
 
 ## Key Technical Constraints
 
@@ -66,7 +124,7 @@ Cards have a ~30KB limit. If a daily report exceeds 20KB: include only `notable`
 
 ## Data Model
 
-SQLite tables: `projects` (tracked repos + GitHub metadata: description, language, topics), `pull_requests` (fetched PR metadata + diff path + diff_status), `analyses` (LLM output: summary, technical_detail, direction_signal, significance), `analysis_inputs` (persisted LLM inputs at analysis time for audit/replay), `reports` (generated reports), `report_deliveries` (per-card delivery tracking). Full schema in `docs/design.md`.
+SQLite tables: `projects` (tracked repos + GitHub metadata: description, language, topics), `pull_requests` (fetched PR metadata + diff path + diff_status), `analyses` (LLM output: summary, technical_detail, direction_signal, significance), `analysis_inputs` (persisted LLM inputs at analysis time for audit/replay), `reports` (generated reports), `report_deliveries` (per-card delivery tracking), `impact_checks` (one row per (PR, downstream target): status `pending`/`failed`/`skipped_budget`/`expired`/decided, verdict fields, retry/alert-attempt counts, `config_hash` + `prompt_version` so checks re-enqueue when config or prompt changes). Migrations are sequential SQL in `src/storage/migrations/` (`007_impact_check.sql`, `008_impact_check_severity.sql` add the impact-check schema). Full schema in `docs/design.md`.
 
 PR significance levels: `routine`, `notable`, `directional_shift`.
 
@@ -242,7 +300,7 @@ On the deployment host, from the repo root:
 ./scripts/deploy.sh
 ```
 
-`deploy.sh` runs `git pull origin main`, rebuilds via `docker compose up -d --build`, then polls the `counterpart-monitor` container health (`data/readiness.json`, must report `ready` and be fresh within 120s) for up to 180s. It exits non-zero and dumps the last 200 log lines if the container is unhealthy or the health check times out.
+`deploy.sh` runs `git pull origin main`, rebuilds via `docker compose up -d --build`, then polls the `impact-checker-bot` container health (`data/readiness.json`, must report `ready` and be fresh within 120s) for up to 180s. It exits non-zero and dumps the last 200 log lines if the container is unhealthy or the health check times out.
 
 ### Post-deploy verification
 

@@ -3,10 +3,15 @@ import { getSettings } from "../config/settings";
 import { runPipeline } from "../pipeline/runner";
 import { stage as collect } from "../pipeline/stages/collect";
 import { stage as analyze } from "../pipeline/stages/analyze";
+import { stage as impactCheck } from "../pipeline/stages/impact-check";
 import { stage as report } from "../pipeline/stages/report";
 import { stage as dispatch } from "../pipeline/stages/dispatch";
 
-const FULL_PIPELINE_STAGES = [collect, analyze, report, dispatch];
+// Daily/weekly full pipeline: collect upstream PRs → analyze → impact-check against downstream Mantle
+// clones → report → dispatch. impact-check sits after analyze (it enqueues from fresh analyses) and
+// before report (the daily report surfaces impact-check counts/alerts). It is a no-op when
+// settings.impactCheck.enabled is false and self-governs its own budget/quota/expiry.
+const FULL_PIPELINE_STAGES = [collect, analyze, impactCheck, report, dispatch];
 const REPORT_ONLY_STAGES = [report, dispatch];
 
 function validateTimezone(tz: string): void {

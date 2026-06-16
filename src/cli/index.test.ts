@@ -15,7 +15,7 @@ describe("CLI dispatcher", () => {
 
     expect(code).toBe(0);
     expect(log).toHaveBeenCalled();
-    expect(log.mock.calls[0]?.[0]).toContain("Counterpart Monitor CLI");
+    expect(log.mock.calls[0]?.[0]).toContain("Impact Checker Bot CLI");
   });
 
   it("prints help when --help follows a command path", async () => {
@@ -25,7 +25,7 @@ describe("CLI dispatcher", () => {
 
     expect(code).toBe(0);
     expect(log).toHaveBeenCalled();
-    expect(log.mock.calls[0]?.[0]).toContain("Counterpart Monitor CLI");
+    expect(log.mock.calls[0]?.[0]).toContain("Impact Checker Bot CLI");
   });
 
   it("keeps command flags available after resolving a command path", () => {

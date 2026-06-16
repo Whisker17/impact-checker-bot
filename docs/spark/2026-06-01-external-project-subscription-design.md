@@ -5,7 +5,7 @@ Status: Approved for implementation planning
 
 ## Problem
 
-Counterpart Monitor currently reads tracked repositories from `config/projects.json` and caches the list in process memory. Updating the monitored repository set requires changing a local file and restarting or otherwise forcing the process to reload. This blocks centralized management: a separate repository cannot own the canonical monitor subscription list, and production cannot pick up repository additions/removals without redeploying or restarting.
+Impact Checker Bot currently reads tracked repositories from `config/projects.json` and caches the list in process memory. Updating the monitored repository set requires changing a local file and restarting or otherwise forcing the process to reload. This blocks centralized management: a separate repository cannot own the canonical monitor subscription list, and production cannot pick up repository additions/removals without redeploying or restarting.
 
 ## Goal
 

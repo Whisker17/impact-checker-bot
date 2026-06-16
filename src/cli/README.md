@@ -1,4 +1,4 @@
-# Counterpart Monitor CLI Guide
+# Impact Checker Bot CLI Guide
 
 这个目录里的 CLI 是给日常测试和手动运维用的入口。它把原来分散在脚本和 runbook 里的常用动作收敛到一个命令树里：
 

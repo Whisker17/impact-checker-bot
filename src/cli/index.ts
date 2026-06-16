@@ -73,7 +73,7 @@ const COMMANDS: CliCommand[] = [
 ];
 
 function printHelp(): void {
-  console.log(`Counterpart Monitor CLI
+  console.log(`Impact Checker Bot CLI
 
 Usage:
   bun run cli -- <command> [options]

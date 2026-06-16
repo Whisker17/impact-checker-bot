@@ -1,5 +1,5 @@
 {
-  "name": "couterpart-codebase-ecosystem",
+  "name": "impact-checker-bot",
   "version": "0.2.5",
   "module": "src/index.ts",
   "type": "module",

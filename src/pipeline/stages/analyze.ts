@@ -19,7 +19,7 @@ function buildBudgetAlertCard(estimatedCost: number, budgetCap: number): object 
   return {
     config: { wide_screen_mode: true },
     header: {
-      title: { tag: "plain_text", content: "Counterpart Monitor · Budget Alert" },
+      title: { tag: "plain_text", content: "Impact Checker Bot · Budget Alert" },
       template: "red",
     },
     elements: [

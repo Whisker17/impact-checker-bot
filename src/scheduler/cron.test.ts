@@ -45,6 +45,45 @@ afterEach(() => {
 });
 
 describe("registerScheduler", () => {
+  it("daily cron runs the full pipeline with impact-check after analyze and before report", async () => {
+    registerScheduler();
+
+    const daily = cronJobs.find((job) => job.expression === "0 9 * * *");
+    expect(daily).toBeDefined();
+
+    await daily!.callback();
+
+    expect(runPipelineCalls).toHaveLength(1);
+    expect(runPipelineCalls[0]?.stages).toEqual([
+      "collect",
+      "analyze",
+      "impact-check",
+      "report",
+      "dispatch",
+    ]);
+    expect(runPipelineCalls[0]?.options?.timezone).toBe("UTC");
+    expect(runPipelineCalls[0]?.options?.reportMode).toBeUndefined();
+  });
+
+  it("weekly cron runs the full pipeline (including impact-check) in weekly mode", async () => {
+    registerScheduler();
+
+    const weekly = cronJobs.find((job) => job.expression === "30 9 * * 1");
+    expect(weekly).toBeDefined();
+
+    await weekly!.callback();
+
+    expect(runPipelineCalls).toHaveLength(1);
+    expect(runPipelineCalls[0]?.stages).toEqual([
+      "collect",
+      "analyze",
+      "impact-check",
+      "report",
+      "dispatch",
+    ]);
+    expect(runPipelineCalls[0]?.options?.reportMode).toBe("weekly");
+  });
+
   it("monthly cron runs report and dispatch only", async () => {
     registerScheduler();
 

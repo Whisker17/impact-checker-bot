@@ -132,7 +132,7 @@ This prevents snapshot test flaking and gives the reader a stable, predictable o
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│  Counterpart Monitor · Daily Digest · 2026-06-06         │  header (orange/yellow/blue)
+│  Impact Checker Bot · Daily Digest · 2026-06-06         │  header (orange/yellow/blue)
 ├──────────────────────────────────────────────────────────┤
 │  5 repos · 12 PR · 🔴 ×2 · 🟡 ×3 · ⚪ ×7                │  metric line
 │                                                          │

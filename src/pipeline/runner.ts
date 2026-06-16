@@ -101,7 +101,7 @@ function buildHealthAlertCard(consecutiveFailures: number): object {
     elements: [
       {
         tag: "markdown",
-        content: `**Counterpart Monitor pipeline has failed ${consecutiveFailures} consecutive times.**\n\nAll stages failed on each of the last ${consecutiveFailures} runs. Check logs:\n\`\`\`\npm2 logs counterpart-monitor\n\`\`\``,
+        content: `**Impact Checker Bot pipeline has failed ${consecutiveFailures} consecutive times.**\n\nAll stages failed on each of the last ${consecutiveFailures} runs. Check logs:\n\`\`\`\ndocker compose logs --tail=200 monitor\n\`\`\``,
       },
     ],
   };

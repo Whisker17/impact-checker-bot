@@ -11,7 +11,7 @@ echo "Waiting for container to become healthy..."
 TIMEOUT=180
 ELAPSED=0
 while [ $ELAPSED -lt $TIMEOUT ]; do
-  STATUS=$(docker inspect --format='{{.State.Health.Status}}' counterpart-monitor 2>/dev/null || echo "not_found")
+  STATUS=$(docker inspect --format='{{.State.Health.Status}}' impact-checker-bot 2>/dev/null || echo "not_found")
   case "$STATUS" in
     healthy)
       echo "Container is healthy."
