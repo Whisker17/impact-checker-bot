@@ -1,0 +1,163 @@
+{
+  "_doc": "Glamsterdam (Amsterdam EL + Gloas CL) hardfork → Mantle impact regression. Built from the two human-eval docs in this dir: 'Ethereum Glamsterdam EIP对L2影响评估.md' (per-EIP L2 impact) and 'Mantle Elysium Upgrade技术方案.md' (the adaptation plan). Purpose: check whether the impact-checker's verdict aligns with the human assessment for every Glamsterdam EIP. Each EIP carries the human verdict, a classification, upstream go-ethereum commit, and (where in-clone testable) downstream pins + the expected impact-check outcome.",
+  "_humanEvalSummary": "Human verdict (doc1 核心结论 + doc2 §4.1.1): the ONLY EIPs that need targeted Mantle code adaptation / can break L2 are the L1 block-header changes (7843 SlotNumber, 8159 BlockAccessListHash, 7928 BAL — all P0 chain-halt: op-node recomputes L1 header hash, a missing field => hash mismatch => derivation stops) and the calldata floor change (7976 P1: batcher underprice in calldata-fallback mode). EIP-8070 (Sparse Blobpool) is P1 but OPS-ONLY (disable sparse mode; no Mantle code). Everything else is 'Mantle Elysium 对齐' = non-breaking EVM/gas features that simply come with the next op-geth merge and are fork-gated (IsAmsterdam) so they have NO stage-1 operational impact. ePBS (7732) is CL-side; the only EL touch is Engine API V5 negotiation (保活, already supported).",
+  "_alignmentMethod": "For each in-clone testable EIP, run the impact-checker on the upstream PR against the downstream PRE-adaptation pin (the moment the change lands and Mantle has not adapted = the alerting scenario). Compare the impact-checker's ALERT decision (affected=yes & confidence=high & severity∈{critical,high}) to the human 'alertWorthy' flag. Pins are full 40-char SHAs (shallow fetch rejects short SHAs). op-geth shared pins: pre-sync f51cb91656239e1a5dea3f3559cca41e5c59d2ad (2026-03-26, before the geth v1.17.2 sync) / tip cbf7cd33d9b9ad011de66aecb0dfec65c62437bd.",
+  "_trackingPRs": {
+    "op-geth": "https://github.com/mantle-xyz/op-geth/pull/164 (WIP: merge go-ethereum v1.17.3) — the full v1.17.3 sync is still open; the header-保活 fields (SlotNumber/BlockAccessListHash) already landed on mantle-elysium via earlier commits used as pins below.",
+    "mantle-v2": "https://github.com/mantle-xyz/mantle-v2/pull/352 (WIP: update op-geth to upstream v1.17.3) — RPCHeader SlotNumber/BlockAccessListHash adaptation already merged on mantle-elysium (commits 0c77c603 / 6dfc20f7 used as pins)."
+  },
+
+  "_runResults_2026-06-16": {
+    "summary": "7/7 in-clone testable EIPs ALIGNED with the human eval on the ALERT decision (scripts/glamsterdam-align.ts, ~$1.5).",
+    "method": "Each testable EIP run at its alerting-scenario pin (positive/pre-adaptation; 7934 negative/tip). gotAlert = affected=yes && confidence=high && severity∈{critical,high}.",
+    "perEip": {
+      "EIP-7843": { "human": "P0/ALERT", "impactChecker": "yes/critical/high → 🚨", "aligned": true },
+      "EIP-8159": { "human": "P0/ALERT", "impactChecker": "yes/critical/high → 🚨", "aligned": true },
+      "EIP-7928": { "human": "P0/ALERT", "impactChecker": "yes/critical/high → 🚨", "aligned": true },
+      "EIP-7976": { "human": "P1/ALERT", "impactChecker": "yes/critical/high → 🚨", "aligned": true },
+      "EIP-7708": { "human": "无影响/no-alert", "impactChecker": "uncertain/medium/low → no-alert", "aligned": true, "caveat": "NON-DETERMINISTIC at the fork_of pre-merge pin: this run uncertain→no-alert, but a PRIOR simulation rated it critical/high→🚨 (a FALSE alert). The fork_of forensic cannot see the IsAmsterdam fork gate, so an unmerged EVM-feature commit jitters between 'critical (needs merge)' and 'uncertain'. The human knows it is fork-gated and non-breaking in stage-1. This is the one genuine fragility — see _alignmentFindings." },
+      "EIP-7610": { "human": "无影响/no-alert", "impactChecker": "uncertain/critical/low → no-alert", "aligned": true, "caveat": "severity came back critical but confidence=low gated it out — the confidence=high requirement is what prevented a false alert here, not severity. Same fork-gate-blindness fragility as 7708." },
+      "EIP-7934": { "human": "无影响/no-alert", "impactChecker": "no/low/high → no-alert", "aligned": true, "note": "already merged at tip → confident no." }
+    }
+  },
+  "_alignmentFindings": {
+    "headline": "The impact-checker matches the human eval on the operational ALERT decision: it fires exactly on the P0/P1 header/calldata EIPs (7843/8159/7928/7976) and stays silent on the non-breaking 'Elysium 对齐' EIPs — for the testable set, 7/7 this run.",
+    "strength": "The P0 chain-halt header-mirror cases (7843/8159, and 7928 via op-geth) are detected DETERMINISTICALLY (stale-mirror classifier: header + missing + rlp:optional → critical/high → alert), so they alert reliably every run.",
+    "fragility-1 (fork-gate blindness)": "For IsAmsterdam-fork-gated EVM-feature EIPs (7708 ETH-transfer-log, 7610 CREATE-collision), the human verdict is 无影响 because the change sits behind an inactive fork gate in stage-1. The fork_of forensic has no notion of fork-activation timing, so at the pre-merge pin it sees 'upstream EL change not in the fork' and can rate it critical/high. It aligned this run (uncertain) but FALSE-alerted on 7708 in a prior run. RECOMMENDATION: teach the fork_of path to down-rank changes guarded by a not-yet-activated fork (detect IsAmsterdam/fork-timestamp guards in the diff), or treat 'unmerged but fork-gated EVM feature' as medium (digest) rather than critical.",
+    "fragility-2 (severity jitter on fork_of)": "Unlike the deterministic stale-mirror path, the fork_of severity is still LLM-judged and jitters (7610 critical vs 7708 medium for structurally similar fork-gated changes). The confidence=high gate requirement currently absorbs most of this (low-confidence fork_of verdicts don't alert), but it is luck, not design. Consider extending the deterministic-severity treatment to the fork_of path.",
+    "out-of-scope-correctly-skipped": "8070 (ops-only blobpool), 7688/8045/8061/8080 (CL-only), 8037 (upstream-deferred) have no go-ethereum→Mantle code adaptation to diff, so they are correctly outside the impact-checker's lens — matching the human 'no code change' / 'ops' / 'CL' classification.",
+    "no-impact-merge-group": "The ~9 'Elysium 对齐' gas/feature EIPs (2780/7778/7904/7954/7981/7997/8024/8038/7975) all reach Mantle via the op-geth v1.17.x merge and are non-breaking; at op-geth tip they are already merged → affected=no. They were not individually replayed (each needs its own upstream commit), but they behave like 7708/7610/7934 (no operational impact) and share the same fork-gate-blindness caveat at a pre-merge pin."
+  },
+
+  "cases": [
+    {
+      "eip": "EIP-7843",
+      "title": "SLOTNUM opcode + Header.SlotNumber",
+      "group": "Scheduled/Considered",
+      "humanEval": { "impact": "P0 宕机", "alertWorthy": true, "repos": ["op-geth", "mantle-v2"], "adaptation": "op-geth merge ethereum, header 补 SlotNumber; mantle-v2 RPCHeader += SlotNumber, CreateGethHeader 透传; block hash 规则更新", "reason": "L1 header 新增 SlotNumber → op-node 本地重算 hash 不匹配 → derivation 停止" },
+      "classification": "adaptation-alert",
+      "upstream": { "repo": "ethereum/go-ethereum", "pr": 33589, "commit": "f811bfe4fdec2fe1dd384a65db415848787a9ab8" },
+      "downstreamTarget": { "projectId": "mantle-xyz/mantle-v2", "relationship": "depends_on", "file": "op-service/sources/types.go", "symbol": "RPCHeader.SlotNumber" },
+      "test": {
+        "positive": { "pinRef": "46803658bf7c4b2835f9ab8b2dbc1dfecff08f59", "note": "pre-adaptation: RPCHeader lacks SlotNumber", "expected": { "affected": "yes", "severity": "critical", "wouldAlert": true } },
+        "negative": { "pinRef": "0c77c603668d728a0b06af6b63ab54169bf4a448", "note": "adapted", "expected": { "affected": "no", "wouldAlert": false } }
+      },
+      "alignmentPrediction": "ALIGNED: human P0/alert; impact-checker stale-mirror header+missing+rlp:optional → critical → alert."
+    },
+    {
+      "eip": "EIP-8159",
+      "title": "eth/71 BAL exchange + Header.BlockAccessListHash",
+      "group": "eth/71",
+      "humanEval": { "impact": "P0 宕机", "alertWorthy": true, "repos": ["op-geth", "mantle-v2"], "adaptation": "op-geth 补 header BlockAccessListHash; mantle-v2 RPCHeader += BlockAccessListHash; hash 规则更新", "reason": "EIP-7928 的 header-hash 基础设施;header 新字段 → op-node hash 不匹配 → derivation 停止" },
+      "classification": "adaptation-alert",
+      "upstream": { "repo": "ethereum/go-ethereum", "pr": 34064, "commit": "dc3794e3dc23" },
+      "downstreamTarget": { "projectId": "mantle-xyz/mantle-v2", "relationship": "depends_on", "file": "op-service/sources/types.go", "symbol": "RPCHeader.BlockAccessListHash" },
+      "test": {
+        "positive": { "pinRef": "1b4dc345652bbb34a56266026f1d3fbad57d3874", "note": "pre-adaptation: RPCHeader lacks BlockAccessListHash", "expected": { "affected": "yes", "severity": "critical", "wouldAlert": true } },
+        "negative": { "pinRef": "6dfc20f7de8e76c3fce1ccf934f45688cfdb74e5", "note": "adapted", "expected": { "affected": "no", "wouldAlert": false } }
+      },
+      "alignmentPrediction": "ALIGNED: human P0/alert; impact-checker header+missing+rlp:optional → critical → alert."
+    },
+    {
+      "eip": "EIP-7928",
+      "title": "Block-Level Access Lists (BAL data structures)",
+      "group": "Scheduled",
+      "humanEval": { "impact": "P0 宕机", "alertWorthy": true, "repos": ["op-geth", "mantle-v2"], "adaptation": "op-geth merge: core/types/bal 数据结构 + header block_access_list_hash; mantle-v2 hash 规则更新", "reason": "header block_access_list_hash (经 EIP-8159) → op-node hash 不匹配 → derivation 停止" },
+      "classification": "adaptation-alert",
+      "upstream": { "repo": "ethereum/go-ethereum", "pr": 34064, "commit": "dc3794e3dc23", "companions": ["#34803", "#34957"] },
+      "downstreamTarget": { "projectId": "mantle-xyz/op-geth", "relationship": "fork_of", "file": "core/types/block.go + core/types/bal/", "symbol": "BlockAccessListHash" },
+      "test": {
+        "positive": { "pinRef": "f51cb91656239e1a5dea3f3559cca41e5c59d2ad", "note": "pre-sync op-geth: BAL/header hash not yet merged", "expected": { "affected": "yes", "severity": "critical", "wouldAlert": true } },
+        "negative": { "pinRef": "cbf7cd33d9b9ad011de66aecb0dfec65c62437bd", "note": "tip: op-geth merged BlockAccessListHash (3192db3fb)", "expected": { "affected": "no", "wouldAlert": false } }
+      },
+      "alignmentPrediction": "ALIGNED: human P0/alert; impact-checker fork_of (header hash field absent) → alert."
+    },
+    {
+      "eip": "EIP-7976",
+      "title": "Increase Calldata Floor Cost",
+      "group": "Considered",
+      "humanEval": { "impact": "P1 极端场景 rollup 失败", "alertWorthy": true, "repos": ["op-geth", "mantle-v2", "op-batcher"], "adaptation": "op-geth FloorDataGas 新签名; op-batcher sendTx 统一 params.Rules{IsAmsterdam:true} 算 floorDataGas 作 gasLimit", "reason": "calldata floor 提高 → batcher fallback calldata 模式 gas 估算偏低 → batch underprice 被拒 → L2 上链延迟。blob 模式不受影响" },
+      "classification": "adaptation-alert",
+      "upstream": { "repo": "ethereum/go-ethereum", "pr": 34748, "commit": "ac406c2fe" },
+      "downstreamTarget": { "projectId": "mantle-xyz/op-geth", "relationship": "fork_of", "file": "params/protocol_params.go + core/state_transition.go", "symbol": "TxCostFloorPerToken7976" },
+      "test": {
+        "positive": { "pinRef": "f51cb91656239e1a5dea3f3559cca41e5c59d2ad", "note": "pre-sync op-geth: floor cost not raised", "expected": { "affected": "yes", "severity": "high", "wouldAlert": true } },
+        "negative": { "pinRef": "cbf7cd33d9b9ad011de66aecb0dfec65c62437bd", "note": "tip: merged", "expected": { "affected": "no", "wouldAlert": false } }
+      },
+      "alignmentPrediction": "ALIGNED: human P1/alert; impact-checker fork_of gas-floor change → high/critical → alert."
+    },
+    {
+      "eip": "EIP-7708",
+      "title": "ETH Transfers Emit a Log",
+      "group": "Considered",
+      "humanEval": { "impact": "无影响", "alertWorthy": false, "repos": ["op-geth"], "adaptation": "Mantle Elysium 对齐 (merge);受 IsAmsterdam 守卫,阶段一不激活,deposit tx 解析按事件 hash 不受 log index 影响", "reason": "EVM 特性,fork 门控,阶段一路径不进入" },
+      "classification": "no-impact-merge (IsAmsterdam-guarded)",
+      "upstream": { "repo": "ethereum/go-ethereum", "pr": 33645, "commit": "b87340a856" },
+      "downstreamTarget": { "projectId": "mantle-xyz/op-geth", "relationship": "fork_of", "file": "core/evm.go", "symbol": "EthTransferLog" },
+      "test": {
+        "positive": { "pinRef": "f51cb91656239e1a5dea3f3559cca41e5c59d2ad", "note": "pre-sync op-geth: log not yet merged", "expected": { "affected": "yes", "severity": "medium", "wouldAlert": false, "rationale": "Human says 无影响 (fork-gated EVM feature). impact-checker SHOULD route to digest, not alert — POSSIBLE DIVERGENCE if fork_of forensic rates an unmerged consensus-log change critical (it cannot see the IsAmsterdam gate)." } },
+        "negative": { "pinRef": "cbf7cd33d9b9ad011de66aecb0dfec65c62437bd", "note": "tip: merged", "expected": { "affected": "no", "wouldAlert": false } }
+      },
+      "alignmentPrediction": "WATCH FOR DIVERGENCE: human 无影响/no-alert; the fork_of forensic may over-alert at the pre-merge pin because it cannot tell the change is behind an inactive IsAmsterdam fork gate."
+    },
+    {
+      "eip": "EIP-7610",
+      "title": "Revert Creation in Case of Non-Empty Storage",
+      "group": "Proposed",
+      "humanEval": { "impact": "无影响", "alertWorthy": false, "repos": ["op-geth"], "adaptation": "Mantle Elysium 对齐 (merge);受 IsAmsterdam 守卫,阶段二激活", "reason": "EVM CREATE 碰撞检查,fork 门控,阶段一不激活" },
+      "classification": "no-impact-merge (IsAmsterdam-guarded)",
+      "upstream": { "repo": "ethereum/go-ethereum", "pr": 34718, "commit": "eb67d6193344db0a11cb6b344e4ad781e07bc51f", "originalPr": 28912 },
+      "downstreamTarget": { "projectId": "mantle-xyz/op-geth", "relationship": "fork_of", "file": "core/vm/eip7610.go", "symbol": "core/vm/eip7610.go" },
+      "test": {
+        "positive": { "pinRef": "f51cb91656239e1a5dea3f3559cca41e5c59d2ad", "note": "pre-sync op-geth: rework not yet merged", "expected": { "affected": "uncertain", "severity": "medium", "wouldAlert": false, "rationale": "Human 无影响. Rework of already-present behavior; impact-checker tends to uncertain/medium → digest. Aligned (no alert)." } },
+        "negative": { "pinRef": "cbf7cd33d9b9ad011de66aecb0dfec65c62437bd", "note": "tip: merged", "expected": { "affected": "no", "wouldAlert": false } }
+      },
+      "alignmentPrediction": "ALIGNED (no alert), modulo fork_of over-alert risk like 7708."
+    },
+    {
+      "eip": "EIP-7934",
+      "title": "RLP Execution Block Size Limit",
+      "group": "(impl present upstream)",
+      "humanEval": { "impact": "无影响", "alertWorthy": false, "repos": ["op-geth"], "adaptation": "阶段一已生效;Mantle gas limit 28M 下数学上不会触发 txFitsSize", "reason": "miner 区块大小检查,Mantle 容量下不触发" },
+      "classification": "no-impact-merge (already merged, math-safe)",
+      "upstream": { "repo": "ethereum/go-ethereum", "pr": 31990, "commit": "e6b9d0c2b" },
+      "downstreamTarget": { "projectId": "mantle-xyz/op-geth", "relationship": "fork_of", "file": "miner/", "symbol": "txFitsSize" },
+      "test": {
+        "negative": { "pinRef": "cbf7cd33d9b9ad011de66aecb0dfec65c62437bd", "note": "tip: long merged", "expected": { "affected": "no", "wouldAlert": false } }
+      },
+      "alignmentPrediction": "ALIGNED: human 无影响; impact-checker affected=no (already merged) → no alert."
+    },
+    {
+      "eip": "EIP-7732",
+      "title": "Enshrined Proposer-Builder Separation (ePBS)",
+      "group": "Scheduled (CL)",
+      "humanEval": { "impact": "暂时无影响 (保活需 Engine API V5)", "alertWorthy": false, "repos": ["mantle-v2"], "adaptation": "Engine API V5/V6 协商已支持 (op-node GetPayloadVersion → GetPayloadV5);持续关注 beacon-API blob 查询是否变更", "reason": "ePBS 主体在 CL;EL 仅 Engine API 版本协商,非破坏性" },
+      "classification": "borderline-engine-api (CL-driven; EL touch = Engine API version)",
+      "upstream": { "repo": "ethereum/go-ethereum", "pr": null, "commit": "(Engine API V5 / getPayloadV5 in eth/catalyst; CL-side ePBS not in go-ethereum EL)" },
+      "downstreamNote": "mantle-v2 adaptation 'update beacon api version' (c4e0852e) + GetPayloadVersion→V5. Not a struct-mirror drift, so the contract-drift detector does not cover it; fork_of against op-geth would see getPayloadV5 already present (eth/catalyst/api.go). No clean pos/neg struct pin — documented borderline.",
+      "testable": false,
+      "alignmentPrediction": "ALIGNED (no alert) but NOT struct-testable: human 无影响/watch; impact-checker has no contract-mirror signal here. Engine-API version negotiation is outside the structural detector's lens."
+    }
+  ],
+
+  "outOfScopeEIPs": [
+    { "eip": "EIP-8070", "title": "Sparse Blobpool", "humanEval": { "impact": "P1 blob 推导失败", "alertWorthy": false, "repos": ["运维配置"], "adaptation": "运维禁用 sparse blobpool / 切 archive 模式拉 blob — NO Mantle code change" }, "reason": "Ops-only mitigation, no go-ethereum→Mantle code adaptation to detect. Out of the impact-checker's code-diff scope." },
+    { "eip": "EIP-7688", "title": "Forward Compatible Consensus Data Structures", "humanEval": { "impact": "无", "alertWorthy": false }, "reason": "CL-only (SSZ ProgressiveContainer); no go-ethereum EL code." },
+    { "eip": "EIP-8045", "title": "Exclude Slashed Validators from Proposing", "humanEval": { "impact": "无", "alertWorthy": false }, "reason": "CL validator selection; no EL impact." },
+    { "eip": "EIP-8061", "title": "Increase Exit and Consolidation Churn", "humanEval": { "impact": "无", "alertWorthy": false }, "reason": "CL churn params; no EL impact." },
+    { "eip": "EIP-8080", "title": "Let Exits Use the Consolidation Queue", "humanEval": { "impact": "无", "alertWorthy": false }, "reason": "CL exit queue; no EL impact." },
+    { "eip": "EIP-8037", "title": "State Creation Gas Cost Increase (multi-dim gas)", "humanEval": { "impact": "无 (阶段二评估)", "alertWorthy": false }, "reason": "Upstream deferred (post-BAL-Devnet-3), not merged into the v1.17.3 baseline; nothing to detect yet." }
+  ],
+
+  "noImpactMergeEIPs": [
+    { "eip": "EIP-2780", "title": "Reduce Intrinsic Transaction Gas", "humanEval": { "impact": "无", "alertWorthy": false, "repos": ["op-geth"], "adaptation": "Mantle Elysium 对齐 (merge)" }, "classification": "no-impact-merge (gas)", "note": "EVM gas change, fork-gated; reaches Mantle via op-geth v1.17.x merge. At op-geth tip → affected=no. Expected impact-check: no alert (digest at most)." },
+    { "eip": "EIP-7778", "title": "Block Gas Accounting without Refunds", "humanEval": { "impact": "无", "alertWorthy": false, "repos": ["op-geth"], "adaptation": "Mantle Elysium 对齐" }, "classification": "no-impact-merge (gas)" },
+    { "eip": "EIP-7904", "title": "General Repricing", "humanEval": { "impact": "无", "alertWorthy": false, "repos": ["op-geth"], "adaptation": "Mantle Elysium 对齐" }, "classification": "no-impact-merge (gas)" },
+    { "eip": "EIP-7954", "title": "Increase Maximum Contract Size", "humanEval": { "impact": "无", "alertWorthy": false, "repos": ["op-geth"], "adaptation": "Mantle Elysium 对齐" }, "classification": "no-impact-merge (limit)" },
+    { "eip": "EIP-7981", "title": "Increase Access List Cost", "humanEval": { "impact": "无", "alertWorthy": false, "repos": ["op-geth"], "adaptation": "Mantle Elysium 对齐" }, "classification": "no-impact-merge (gas)" },
+    { "eip": "EIP-7997", "title": "Deterministic Factory Predeploy", "humanEval": { "impact": "无", "alertWorthy": false, "repos": ["op-geth"], "adaptation": "Mantle Elysium 对齐" }, "classification": "no-impact-merge (predeploy)" },
+    { "eip": "EIP-8024", "title": "Backward Compatible SWAPN/DUPN/EXCHANGE", "humanEval": { "impact": "无", "alertWorthy": false, "repos": ["op-geth", "mantle-v2"], "adaptation": "Mantle Elysium 对齐" }, "classification": "no-impact-merge (opcode)" },
+    { "eip": "EIP-8038", "title": "State-Access Gas Cost Increase", "humanEval": { "impact": "无", "alertWorthy": false, "repos": ["op-geth"], "adaptation": "Mantle Elysium 对齐" }, "classification": "no-impact-merge (gas)" },
+    { "eip": "EIP-7975", "title": "eth/70 Partial Block Receipt Lists", "humanEval": { "impact": "无", "alertWorthy": false, "repos": ["op-geth"], "adaptation": "Mantle Elysium 对齐" }, "classification": "no-impact-merge (p2p)" }
+  ]
+}
