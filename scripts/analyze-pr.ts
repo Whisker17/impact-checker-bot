@@ -37,8 +37,10 @@ function parseArgs(argv: string[]) {
 function pinCloneToRef(cloneDir: string, ref: string): string {
   const git = (args: string[]) =>
     execFileSync("git", args, { cwd: cloneDir, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] });
-  // GitHub allows fetching a reachable SHA (or branch/tag) directly; --depth 1 keeps it shallow.
-  git(["fetch", "--depth", "1", "origin", ref]);
+  // GitHub allows fetching a reachable SHA (or branch/tag) directly. Fetch with history depth (not --depth 1):
+  // the fork_of forensic uses `git log -S/--grep` over history to confirm an upstream change is already
+  // merged here; a depth-1 shallow pin starves it of that history and degrades confident "no" -> "uncertain".
+  git(["fetch", "--depth", "1000", "origin", ref]);
   git(["reset", "--hard", "FETCH_HEAD"]);
   return git(["rev-parse", "HEAD"]).trim();
 }

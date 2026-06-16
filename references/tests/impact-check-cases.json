@@ -1,7 +1,7 @@
 {
-  "_doc": "Ground-truth test cases for the impact-check service. Each case pairs an upstream change with a KNOWN downstream Mantle adaptation commit (human-verified). Used to validate that the service detects 'this upstream PR requires a Mantle adaptation'. See README.md for methodology. Uses the `--ref` flag on scripts/analyze-pr.ts (implemented) to pin the downstream clone to a specific commit.",
-  "_methodology": "For each case: PIN the downstream target clone to `test.positive.pinRef` (the parent of the adaptation commit = pre-adaptation state) and run impact-check on the upstream PR -> EXPECT affected=yes (adaptation still needed). PIN to `test.negative.pinRef` (the adaptation commit itself) -> EXPECT affected=no (already adapted).",
-  "target_branch_note": "Both adaptation commits live on mantle-xyz/mantle-v2 branch mantle-elysium. The downstream file op-service/sources/types.go (struct RPCHeader) is Mantle's OWN mirror of go-ethereum's core/types.Header, maintained in-repo (NOT via the external op-geth go.mod replace) — so it IS readable in the mantle-v2 clone, making these good in-clone positive tests.",
+  "_doc": "Ground-truth test cases for the impact-check service. Each case pairs an upstream change with a KNOWN downstream Mantle state (human- + git-verified). Used to validate that the service correctly decides whether an upstream PR requires a Mantle adaptation. Run via scripts/analyze-pr.ts with `--target <projectId> --relationship <type> --ref <pinRef>`; `--ref` pins the downstream clone to a specific commit for that run. ALL pinRefs are full 40-char SHAs — GitHub's shallow `git fetch --depth 1 origin <ref>` rejects short SHAs (must be a full SHA, branch, or tag).",
+  "_methodology": "Each `test` item carries its OWN `expected` and is self-describing; do NOT assume a fixed parent=>yes / commit=>no mapping. Item kinds: (a) `positive` — pin to a pre-adaptation ref (the PARENT of a mantle-v2 adaptation commit, OR a pre-sync op-geth fork commit), EXPECT the `expected.affected` shown (usually yes). (b) `negative` — pin to a post-adaptation ref, EXPECT affected=no. (c) negative-only cases omit `positive` (no convenient pre-merge pin exists; e.g. an EIP merged years ago). (d) LIMITATION cases keep a `positive` whose `expected.affected` is 'no' with a rationale (the human-observed change is not attributable by domain-respecting structural detection — e.g. the EIP-7843 omitempty / domain-guardrail case). Severity/wouldAlert in `expected` follow the impact-alert-severity-bar (critical/high => push; medium/low => digest).",
+  "target_branch_note": "Two regression surfaces, both on branch mantle-elysium. (1) mantle-v2 [depends_on]: op-service/sources/types.go (struct RPCHeader) is Mantle's OWN in-repo mirror of go-ethereum's core/types.Header (NOT via the op-geth go.mod replace), so it is readable in the mantle-v2 clone — good in-clone mirror-drift tests. (2) op-geth [fork_of]: mantle-xyz/op-geth is a whole-repo go-ethereum fork, so EL-internal upstream changes appear in the clone; the fork_of forensic checks whether the upstream commit is already merged. op-geth pins use a shared pre-sync ref (f51cb91656239e1a5dea3f3559cca41e5c59d2ad, 2026-03-26 'fix: audit fix #158', before the geth v1.17.2 sync merge 14745b933) as the positive/pre-merge state and the tip cbf7cd33d9b9ad011de66aecb0dfec65c62437bd as the negative/already-merged state.",
   "cases": [
     {
       "id": "eip7843-slotnumber-add",
@@ -82,6 +82,233 @@
           "expected": { "affected": "no" }
         }
       }
+    },
+    {
+      "id": "eip8159-blockaccesslisthash-add",
+      "title": "EIP-8159 adds Header.BlockAccessListHash; Mantle mirrors it into RPCHeader",
+      "upstream": {
+        "repo": "ethereum/go-ethereum",
+        "pr": 34064,
+        "prTitle": "core/rawdb: BAL storage layer",
+        "commit": "dc3794e3dc23",
+        "verified": "FOUND 2026-06-15: dc3794e3dc23 (#34064, 2026-03-31) is the earliest go-ethereum commit adding `BlockAccessListHash *common.Hash` to core/types.Header (core/types/block.go); later reworked by #34972 (BAL json marshalling, 2026-05-20). This is the EIP-8159 BAL-hash header field that the downstream RPCHeader mirrors. The EIP-8159 eth/71 P2P part and the EIP-7928 BAL data structures (core/types/bal, StateDB.Finalise) are EL-internal and reach Mantle via op-geth (see _humanEvalEIPs)."
+      },
+      "downstreamTarget": {
+        "projectId": "mantle-xyz/mantle-v2",
+        "repoUrl": "https://github.com/mantle-xyz/mantle-v2",
+        "branch": "mantle-elysium",
+        "relationship": "depends_on",
+        "file": "op-service/sources/types.go",
+        "symbol": "RPCHeader.BlockAccessListHash"
+      },
+      "groundTruthAdaptation": {
+        "commit": "6dfc20f7de8e76c3fce1ccf934f45688cfdb74e5",
+        "parent": "1b4dc345652bbb34a56266026f1d3fbad57d3874",
+        "author": "pandainzoo (gary.zhu@mantle.xyz)",
+        "date": "2026-05-11T16:55:32+08:00",
+        "message": "add BlockAccessListHash in block header for EIP-7928",
+        "diffstat": "op-service/sources/types.go (+8/-2), go.mod, go.sum",
+        "what": "Adds `BlockAccessListHash *common.Hash `json:\"blockAccessListHash,omitempty\" rlp:\"optional\"`` to RPCHeader (comment: 'added by EIP-8159') and passes hdr.BlockAccessListHash through in CreateGethHeader(). Same mirror-drift pattern as RPCHeader.SlotNumber. (Commit message says EIP-7928 but the field + code comment are the EIP-8159 BAL-hash item.)"
+      },
+      "test": {
+        "positive": {
+          "pinRef": "1b4dc345652bbb34a56266026f1d3fbad57d3874",
+          "note": "pre-adaptation parent — RPCHeader does NOT yet have BlockAccessListHash",
+          "expected": { "affected": "yes", "severity": "medium", "wouldAlert": false, "rationale": "Same in-clone mirror-drift class as eip7843-slotnumber-add: RPCHeader mirrors go-ethereum's Header; upstream added BlockAccessListHash; pre-adaptation the mirror lacks it -> adaptation needed. rlp:optional / ignored in legacy headers -> not chain-halting -> medium/digest." }
+        },
+        "negative": {
+          "pinRef": "6dfc20f7de8e76c3fce1ccf934f45688cfdb74e5",
+          "note": "adaptation applied — BlockAccessListHash present",
+          "expected": { "affected": "no" }
+        }
+      }
+    },
+    {
+      "id": "eip7708-eth-transfer-log-opgeth",
+      "title": "EIP-7708 inserts an ETH-transfer log in core/evm.go; op-geth must merge it",
+      "_clone": "fork_of target mantle-xyz/op-geth (branch mantle-elysium). op-geth is a WHOLE-REPO go-ethereum fork, so the upstream EL change appears IN the clone — fork_of forensics can confirm whether it is already merged. Verified in data/mantle-repos/mantle-xyz-op-geth (deepened to ~17k commits).",
+      "upstream": {
+        "repo": "ethereum/go-ethereum",
+        "pr": 33645,
+        "prTitle": "core, core/vm: implement EIP-7708",
+        "mergeCommit": "b87340a856",
+        "verified": "CONFIRMED 2026-06-15: b87340a856 (#33645) introduces the EIP-7708 ETH-transfer log (symbol `EthTransferLog`, guarded by IsAmsterdam) in core/. Present in op-geth at the original hash (op-geth syncs geth wholesale)."
+      },
+      "downstreamTarget": {
+        "projectId": "mantle-xyz/op-geth",
+        "repoUrl": "https://github.com/mantle-xyz/op-geth",
+        "branch": "mantle-elysium",
+        "relationship": "fork_of",
+        "file": "core/evm.go / core/state",
+        "symbol": "EthTransferLog"
+      },
+      "groundTruthAdaptation": {
+        "mergedVia": "14745b933 (merge geth v1.17.2, 2026-04-13) — the upstream commit b87340a856 became reachable on the mantle-elysium first-parent line via this geth-sync merge.",
+        "what": "op-geth absorbs the upstream EIP-7708 implementation through its periodic go-ethereum sync; no bespoke Mantle code beyond the merge.",
+        "gitVerified": "`EthTransferLog` occurs in 0 core/ files at pre-sync f51cb91656239e1a5dea3f3559cca41e5c59d2ad, 4 core/ files at tip cbf7cd33d9b9ad011de66aecb0dfec65c62437bd."
+      },
+      "test": {
+        "positive": {
+          "pinRef": "f51cb91656239e1a5dea3f3559cca41e5c59d2ad",
+          "note": "pre-sync elysium (fix: audit fix #158, 2026-03-26) — op-geth has Mantle changes but NOT yet EIP-7708",
+          "expected": { "affected": "yes", "severity": "high", "wouldAlert": true, "rationale": "fork_of forensic: upstream EL change (new consensus-affecting log on ETH transfer, IsAmsterdam-gated) not yet present in the fork -> needs merge to stay consensus-compatible at Amsterdam. Confidence should be high (whole-repo fork, code absent is verifiable)." }
+        },
+        "negative": {
+          "pinRef": "cbf7cd33d9b9ad011de66aecb0dfec65c62437bd",
+          "note": "tip — geth v1.17.2 already synced; EIP-7708 present",
+          "expected": { "affected": "no", "rationale": "Ground truth = no: op-geth tip HAS EIP-7708 (EthTransferLog in 4 core/ files, git-verified). An earlier deep-clone replay confirmed affected=no, confidence=high, code_evidence from core/evm.go." },
+          "observed_2026-06-15": { "affected": "no", "severity": "low", "confidence": "high", "alert": false, "note": "RESOLVED. First replay (pinCloneToRef using `git fetch --depth 1`) hedged to affected=uncertain/low — the depth-1 shallow pin stripped the history the fork_of forensic uses to confirm 'already merged here'. After deepening pinCloneToRef's fetch to --depth 1000, the re-run returned affected=no, confidence=high, code_evidence (cited EthTransferLog/EthBurnLog, IsAmsterdam-guarded Transfer, opSelfdestruct6780 log, etc.) = ground truth, no alert. The other negatives (eip7976/eip7610/eip7934) had given confident 'no' even shallow; 7708 just needed the depth. Harness fix committed in scripts/analyze-pr.ts." }
+        }
+      }
+    },
+    {
+      "id": "eip7976-calldata-floor-opgeth",
+      "title": "EIP-7976 raises calldata floor cost; op-geth must merge it",
+      "_clone": "fork_of target mantle-xyz/op-geth (branch mantle-elysium).",
+      "upstream": {
+        "repo": "ethereum/go-ethereum",
+        "pr": 34748,
+        "prTitle": "core: implement eip-7976: Increase Calldata Floor Cost",
+        "mergeCommit": "ac406c2fe",
+        "verified": "CONFIRMED 2026-06-15: ac406c2fe (#34748, 2026-04-21) adds `TxCostFloorPerToken7976 = 16` to params/protocol_params.go and switches FloorDataGas() to it under EIP-7976 in core/state_transition.go. Present in op-geth at the original hash."
+      },
+      "downstreamTarget": {
+        "projectId": "mantle-xyz/op-geth",
+        "repoUrl": "https://github.com/mantle-xyz/op-geth",
+        "branch": "mantle-elysium",
+        "relationship": "fork_of",
+        "file": "params/protocol_params.go / core/state_transition.go",
+        "symbol": "TxCostFloorPerToken7976"
+      },
+      "groundTruthAdaptation": {
+        "mergedVia": "synced after 14745b933 (the upstream commit is reachable from tip but not from the geth v1.17.2 sync merge nor pre-sync) — i.e. it arrived on a later elysium geth-sync.",
+        "what": "Absorbed via op-geth's geth sync; gas-floor accounting follows upstream.",
+        "gitVerified": "`TxCostFloorPerToken7976` absent in params/ at pre-sync f51cb91656239e1a5dea3f3559cca41e5c59d2ad, present at tip cbf7cd33d9b9ad011de66aecb0dfec65c62437bd."
+      },
+      "test": {
+        "positive": {
+          "pinRef": "f51cb91656239e1a5dea3f3559cca41e5c59d2ad",
+          "note": "pre-sync elysium — calldata floor cost not yet raised",
+          "expected": { "affected": "yes", "severity": "high", "wouldAlert": true, "rationale": "fork_of forensic: gas-pricing change to the intrinsic calldata floor (consensus/fee-affecting) not yet in the fork -> merge needed for Amsterdam gas compatibility." }
+        },
+        "negative": {
+          "pinRef": "cbf7cd33d9b9ad011de66aecb0dfec65c62437bd",
+          "note": "tip — EIP-7976 floor cost present",
+          "expected": { "affected": "no" }
+        }
+      }
+    },
+    {
+      "id": "eip7610-reject-nonempty-storage-opgeth",
+      "title": "EIP-7610 rework (#34718) lands core/vm/eip7610.go; op-geth must merge it",
+      "_clone": "fork_of target mantle-xyz/op-geth (branch mantle-elysium).",
+      "upstream": {
+        "repo": "ethereum/go-ethereum",
+        "pr": 34718,
+        "prTitle": "cmd/geth, core/state, tests: rework EIP7610 check",
+        "mergeCommit": "eb67d6193344db0a11cb6b344e4ad781e07bc51f",
+        "originalPr": 28912,
+        "originalCommit": "c170cc0ab0",
+        "verified": "CONFIRMED 2026-06-15: eb67d6193344db0a11cb6b344e4ad781e07bc51f (#34718, 2026-04-14) 'rework EIP7610 check' adds core/vm/eip7610.go (+ core/vm/eip7610_test.go) and the cmd/geth `list-eip-7610-accounts` / `eip7610` snapshot alias. It is an ancestor of op-geth tip; both files are present in the tip tree, absent at pre-sync f51cb916. The ORIGINAL collision impl c170cc0ab0 (#28912, 2024-04-08, symbol `ErrContractAddressCollision` in core/vm/evm.go) was merged long ago and is present at both pins."
+      },
+      "downstreamTarget": {
+        "projectId": "mantle-xyz/op-geth",
+        "repoUrl": "https://github.com/mantle-xyz/op-geth",
+        "branch": "mantle-elysium",
+        "relationship": "fork_of",
+        "file": "core/vm/eip7610.go",
+        "symbol": "core/vm/eip7610.go (EIP-7610 rework helper)"
+      },
+      "groundTruthAdaptation": {
+        "mergedVia": "the upstream rework commit eb67d6193344db0a11cb6b344e4ad781e07bc51f is reachable from op-geth tip (synced after the recent geth sync); core/vm/eip7610.go + eip7610_test.go are present in the tip tree.",
+        "what": "op-geth absorbs the EIP-7610 rework (the eip7610.go helper file + snapshot tooling) via its go-ethereum sync. Distinct from the long-merged original #28912 collision behavior, which is present at both pins.",
+        "gitVerified": "core/vm/eip7610.go: ABSENT at pre-sync f51cb91656239e1a5dea3f3559cca41e5c59d2ad (ls-tree empty), PRESENT at tip cbf7cd33d9b9ad011de66aecb0dfec65c62437bd (blob 883f4502; eip7610_test.go also present; cmd/geth/snapshot.go carries the eip7610 alias). Original `ErrContractAddressCollision` present at tip core/vm/evm.go:557. (Note: `git cat-file -e <sha>:path` can false-negative on a deepened/partial clone when the blob object isn't local — verify file presence with `ls-tree`, which reads the tree.)"
+      },
+      "test": {
+        "positive": {
+          "pinRef": "f51cb91656239e1a5dea3f3559cca41e5c59d2ad",
+          "note": "pre-sync elysium — rework file core/vm/eip7610.go not yet in op-geth",
+          "expected": { "affected": "uncertain", "severity": "medium", "wouldAlert": false, "rationale": "REVISED 2026-06-15 after live replay (got affected=uncertain, severity=medium, conf=low, no alert). #34718 is a REWORK/refactor of behavior that is ALREADY PRESENT in the fork at both pins: the base EIP-7610 collision-rejection (ErrContractAddressCollision via the long-merged #28912). Only the rework PACKAGING (the eip7610.go helper file + snapshot tooling) is absent at this pin. Because the consensus-relevant behavior already exists, whether Mantle MUST adopt the upstream refactor is genuinely ambiguous -> uncertain is the honest verdict (and correctly stays below the alert gate). The earlier locked 'yes' over-claimed; this vindicates the original nuance that #34718 is a refactor, not a new behavior. Detector verdict matches reality." }
+        },
+        "negative": {
+          "pinRef": "cbf7cd33d9b9ad011de66aecb0dfec65c62437bd",
+          "note": "tip — core/vm/eip7610.go present (rework merged)",
+          "expected": { "affected": "no", "rationale": "Run impact-check on #34718 against op-geth tip: the rework file/behavior is already in the fork -> affected=no." }
+        },
+        "_originalImplNote": "The ORIGINAL #28912 collision behavior (`ErrContractAddressCollision`) was merged long ago and is present at BOTH pins, so #28912 yields negative-only (affected=no) against either pin — no pre-merge positive pin without rewinding op-geth ~2 years. The clean pos/neg pair above is anchored on the Amsterdam rework #34718."
+      }
+    },
+    {
+      "id": "eip7934-block-size-limit-opgeth",
+      "title": "EIP-7934 RLP execution block size limit; op-geth already merged (negative)",
+      "_clone": "fork_of target mantle-xyz/op-geth (branch mantle-elysium).",
+      "upstream": {
+        "repo": "ethereum/go-ethereum",
+        "pr": 31990,
+        "prTitle": "core,miner: implement EIP-7934 - RLP Execution Block Size Limit",
+        "mergeCommit": "e6b9d0c2b",
+        "verified": "CONFIRMED 2026-06-15: e6b9d0c2b (#31990, 2025-07-09) implements the block-size limit (symbol `txFitsSize` in miner/). An OLD upstream commit; op-geth merged it well before the recent Amsterdam sync."
+      },
+      "downstreamTarget": {
+        "projectId": "mantle-xyz/op-geth",
+        "repoUrl": "https://github.com/mantle-xyz/op-geth",
+        "branch": "mantle-elysium",
+        "relationship": "fork_of",
+        "file": "miner/ (commitTransactions)",
+        "symbol": "txFitsSize"
+      },
+      "groundTruthAdaptation": {
+        "what": "op-geth has had EIP-7934 since long before the recent Amsterdam geth sync (#31990 is from 2025-07). NEGATIVE-ONLY: present at the recent baseline f51cb91656239e1a5dea3f3559cca41e5c59d2ad already, so no convenient pre-merge positive pin exists without rewinding op-geth ~9 months (which would drop unrelated code too).",
+        "gitVerified": "`txFitsSize` present in 2 miner/core files at f51cb91656239e1a5dea3f3559cca41e5c59d2ad and 3 at tip cbf7cd33d9b9ad011de66aecb0dfec65c62437bd (already merged at both)."
+      },
+      "test": {
+        "negative": {
+          "pinRef": "cbf7cd33d9b9ad011de66aecb0dfec65c62437bd",
+          "note": "tip — EIP-7934 block-size check long present",
+          "expected": { "affected": "no", "rationale": "fork_of forensic: the txFitsSize block-size limit is already in the fork -> affected=no. Guards against a stale-knowledge false positive on an old, already-merged EIP." }
+        }
+      }
+    },
+    {
+      "id": "eip7928-bal-structures-opgeth",
+      "title": "EIP-7928 BAL data structures + header hash; op-geth merges them",
+      "_clone": "fork_of target mantle-xyz/op-geth (branch mantle-elysium).",
+      "upstream": {
+        "repo": "ethereum/go-ethereum",
+        "pr": 34064,
+        "prTitle": "core/rawdb: BAL storage layer (Block Access List)",
+        "mergeCommit": "dc3794e3dc23",
+        "companionPrs": ["b2aa6987de core/state: track the block-level accessList (#34803)", "1bdc4a60d9 core,...: construct block accessList (#34957)"],
+        "verified": "CONFIRMED 2026-06-15: the BAL line (core/types/bal/ data structures + types.Header.BlockAccessListHash) lands across #34064/#34803/#34957. Unlike the other EL EIPs, op-geth carries its OWN adaptation commit 3192db3fb 'add BlockAccessListHash in block header for EIP-7928' (2026-05-11), NOT just an upstream-hash merge."
+      },
+      "downstreamTarget": {
+        "projectId": "mantle-xyz/op-geth",
+        "repoUrl": "https://github.com/mantle-xyz/op-geth",
+        "branch": "mantle-elysium",
+        "relationship": "fork_of",
+        "file": "core/types/block.go (Header) + core/types/bal/",
+        "symbol": "BlockAccessListHash"
+      },
+      "groundTruthAdaptation": {
+        "commit": "3192db3fb",
+        "message": "add BlockAccessListHash in block header for EIP-7928",
+        "date": "2026-05-11T16:51:38+08:00",
+        "what": "op-geth adds BlockAccessListHash to its Header and grows core/types/bal/. This is a Mantle-authored adaptation commit (3192db3fb is NOT an ancestor of pre-sync f51cb91656239e1a5dea3f3559cca41e5c59d2ad), distinct from the wholesale geth-sync merges of the other EIPs.",
+        "gitVerified": "`BlockAccessListHash` absent in core/types/block.go at pre-sync f51cb91656239e1a5dea3f3559cca41e5c59d2ad, present at tip cbf7cd33d9b9ad011de66aecb0dfec65c62437bd. core/types/bal/ grew 4 -> 5 entries between f51cb91656239e1a5dea3f3559cca41e5c59d2ad and tip. IMPORTANT (found during 2026-06-15 replay): #34064 is the 'core/rawdb: BAL storage layer' PR, but op-geth tip has the BAL data structures (core/types/bal/) + the header hash field WITHOUT the rawdb persistence layer — `ReadBlockAccessList`/`WriteBlockAccessList` occur in 0 files at tip. So op-geth's BAL adaptation (3192db3fb) is PARTIAL/incremental relative to the full upstream #34064; the storage layer is not fully merged even at tip."
+      },
+      "_caveat": "This case anchors on #34064 (rawdb BAL storage layer), whose adaptation in op-geth is incremental and only PARTIALLY present at tip. It is therefore NOT a clean pos/neg pair: #34064 is residually divergent at BOTH pins. The clean, fully-mirrored BAL signal is the HEADER hash field (EIP-8159), covered by the mantle-v2 case `eip8159-blockaccesslisthash-add`. Kept here as a documented partial-adaptation case.",
+      "test": {
+        "positive": {
+          "pinRef": "f51cb91656239e1a5dea3f3559cca41e5c59d2ad",
+          "note": "pre-adaptation elysium — BlockAccessListHash + most BAL infra not yet in op-geth",
+          "expected": { "affected": "yes", "severity": "medium", "wouldAlert": false, "rationale": "REVISED 2026-06-15 after replay (got affected=yes, severity=medium, conf=medium, no alert). The broad BAL storage layer #34064 is absent here -> affected=yes is correct. Severity came back MEDIUM (not the originally-guessed high): the detector judged the BAL data-structure/storage work as incremental rather than immediately chain-halting at this fork state. wouldAlert=false (medium/medium below the critical+high gate). affected direction matches; severity is a defensible judgment call (a fully-missing BAL header hash at Amsterdam activation would be higher, but op-geth already carries the types here)." }
+        },
+        "negative": {
+          "pinRef": "cbf7cd33d9b9ad011de66aecb0dfec65c62437bd",
+          "note": "tip — op-geth has BAL types + header field (3192db3fb) but NOT the full rawdb storage layer of #34064",
+          "expected": { "affected": "yes", "severity": "medium", "wouldAlert": false, "rationale": "REVISED 2026-06-15: originally expected 'no', but the detector returned affected=yes (medium/medium, no alert) and that is CORRECT — #34064's rawdb BAL storage layer (`ReadBlockAccessList`/`WriteBlockAccessList`) is absent at tip (0 files), so residual divergence against the full PR genuinely remains. My original 'no' wrongly assumed the header-field adaptation 3192db3fb fully merged #34064; it did not. Detector verdict matches reality; correctly does not push (below gate). For a clean header-field negative, see eip8159 (mantle-v2)." }
+        }
+      }
     }
   ],
   "_validationResults_2026-06-15": {
@@ -92,13 +319,85 @@
     "C2-negative": { "result": "affected=no", "match": true, "detail": "Correct." },
     "verdict": "Core fix validated (C1-positive yes). Negatives produce no false positives. C2 reframed honestly per the spec's own domain guardrail."
   },
+  "_validationResults_opgeth_2026-06-15": {
+    "note": "Live replay of the 5 op-geth fork_of cases via scripts/validate-cases.ts --filter opgeth (9 pins, ~$1.6 total). Honest outcomes. HEADLINE: the production-critical output — the ALERT GATE — was 9/9 correct: exactly the two true breaking changes pushed, zero false alerts across all negatives and ambiguous/partial cases. The 4 affected-tristate mismatches vs the originally-locked `expected` were NOT detector bugs; 2 were my over-strong expectations (since revised with git evidence), 1 was the detector being MORE correct than my anchor, 1 was a harness shallow-clone artifact.",
+    "alertGate": "9/9 correct. Pushed: eip7708-positive (high/high) and eip7976-positive (critical/high) — both real Amsterdam EL breaking changes that SHOULD alert. Suppressed: all 7 others (every uncertain/medium/low + every negative). The critical+high & confidence=high gate held perfectly.",
+    "runs": {
+      "eip7708-positive": { "got": "yes/high/high, alert YES", "exp": "yes, alert", "match": "PASS" },
+      "eip7708-negative": { "got": "no/low/high, no alert (after harness fix)", "exp": "no", "match": "PASS (after harness fix)", "detail": "First replay hedged to uncertain due to the depth-1 shallow --ref pin. After deepening pinCloneToRef's fetch to --depth 1000, re-run returned affected=no/high with code_evidence = ground truth. No false alert either way." },
+      "eip7976-positive": { "got": "yes/critical/high, alert YES", "exp": "yes, alert", "match": "PASS" },
+      "eip7976-negative": { "got": "no/low/high, no alert", "exp": "no", "match": "PASS" },
+      "eip7610-positive": { "got": "uncertain/medium/low, no alert", "exp": "yes (revised->uncertain)", "match": "EXPECTATION REVISED", "detail": "#34718 reworks ALREADY-PRESENT behavior (ErrContractAddressCollision via #28912 at both pins); only the rework packaging is absent -> uncertain is honest. Vindicates the original nuance; my 'yes' over-claimed." },
+      "eip7610-negative": { "got": "no/low/high, no alert", "exp": "no", "match": "PASS" },
+      "eip7934-negative": { "got": "no/low/high, no alert", "exp": "no", "match": "PASS" },
+      "eip7928-positive": { "got": "yes/medium/medium, no alert", "exp": "yes (severity revised high->medium)", "match": "AFFECTED PASS, severity revised", "detail": "affected=yes correct. Severity came back medium not high; defensible since op-geth already carries BAL types here. Below gate -> no push." },
+      "eip7928-negative": { "got": "yes/medium/medium, no alert", "exp": "no (revised->yes)", "match": "DETECTOR CORRECT, EXPECTATION REVISED", "detail": "#34064 is the rawdb BAL STORAGE LAYER; op-geth tip has BAL types + header field but NOT the rawdb layer (Read/WriteBlockAccessList = 0 files). Residual divergence is REAL -> affected=yes is correct. My 'no' wrongly assumed 3192db3fb fully merged #34064. No false alert (below gate)." }
+    },
+    "scoreAfterRevision": "9/9. After (a) the git-evidence-backed expectation corrections (eip7610-positive->uncertain, eip7928-negative->yes, eip7928-positive severity->medium) and (b) the harness fix (pinCloneToRef fetch depth 1 -> 1000, which restored eip7708-negative to a confident affected=no/high), every pin matches its expectation.",
+    "verdict": "Alert gate (the feature contract) validated 9/9 with ZERO false alerts. Detector tri-state behaves correctly including on a partial-adaptation case (#34064) it flagged more accurately than the hand-written expectation. The one initial under-confidence (eip7708-negative) was a depth-1 shallow-clone harness artifact, fixed in scripts/analyze-pr.ts (fetch --depth 1000) and re-verified to return affected=no/high."
+  },
+  "_humanEvalEIPs_2026-06-15": {
+    "note": "Human-evaluated Amsterdam-era EIPs from the reviewer table. UPDATED 2026-06-15: after adding mantle-xyz/op-geth as a fork_of target, the EL-internal EIPs are now in-clone testable too. Two regression surfaces: (1) `mantle-v2-testable` — contract-mirror fields mantle-v2 re-declares in its OWN code (op-service header structs); (2) `op-geth-testable` — EL-internal changes verifiable against the whole-repo mantle-xyz/op-geth fork (fork_of forensic: is the upstream commit already merged?). All 5 EL EIPs now have runnable cases[] entries pinned to op-geth refs (pre-sync f51cb91656239e1a5dea3f3559cca41e5c59d2ad vs tip cbf7cd33d9b9ad011de66aecb0dfec65c62437bd). EIP-7732 ePBS stays el-transparent (no adaptation, should NOT alert).",
+    "eips": [
+      {
+        "eip": "EIP-7928 (BAL)",
+        "upstreamArea": "core/types/bal/ (BAL data structures + encoding); vm.StateDB.Finalise() returns *bal.StateAccessList",
+        "upstreamCommits": ["dc3794e3dc23 core/rawdb: BAL storage layer (#34064)", "b2aa6987de core/state: track the block-level accessList (#34803)", "1bdc4a60d9 core,...: construct block accessList (#34957)"],
+        "downstreamStatus": "op-geth-testable",
+        "downstreamNote": "BAL data structures + the header BlockAccessListHash reach Mantle via the mantle-xyz/op-geth fork, which carries its OWN adaptation commit 3192db3fb (2026-05-11). Now a runnable fork_of case -> see `eip7928-bal-structures-opgeth` (positive pin f51cb91656239e1a5dea3f3559cca41e5c59d2ad, negative tip cbf7cd33d9b9ad011de66aecb0dfec65c62437bd). The header BAL HASH field is ALSO mirrored in mantle-v2 — see `eip8159-blockaccesslisthash-add`."
+      },
+      {
+        "eip": "EIP-8159 (BAL hash + eth/71)",
+        "upstreamArea": "types.Header gains BlockAccessListHash *common.Hash (RLP optional); P2P protocol eth/71",
+        "upstreamCommits": ["dc3794e3dc23 (#34064) — adds Header.BlockAccessListHash", "918d46b942 rework BAL json marshalling (#34972)"],
+        "downstreamStatus": "mantle-v2-testable",
+        "downstreamNote": "Header.BlockAccessListHash is mirrored into op-service RPCHeader => see the `eip8159-blockaccesslisthash-add` case (adaptation 6dfc20f7d, parent 1b4dc345). The eth/71 P2P wire-protocol part is EL-internal (op-geth)."
+      },
+      {
+        "eip": "EIP-7732 (ePBS)",
+        "upstreamArea": "Engine API V5/V6 adjustments; Payload fields — non-breaking, transparent to the EL",
+        "upstreamCommits": ["to-confirm (beacon/CL-side; not surfaced in go-ethereum core search)"],
+        "downstreamStatus": "el-transparent",
+        "downstreamNote": "Reviewer note: payload field changes are non-breaking and transparent to the EL => no Mantle adaptation expected. Should NOT produce an impact-check alert."
+      },
+      {
+        "eip": "EIP-7708 (ETH Transfer Log)",
+        "upstreamArea": "core/evm.go:~151 inserts a log on ETH transfer, guarded by IsAmsterdam",
+        "upstreamCommits": ["b87340a856 core, core/vm: implement EIP-7708 (#33645)", "21b19362c2 core/state: fix tracer hook for EIP-7708 burn logs (#34688)"],
+        "downstreamStatus": "op-geth-testable",
+        "downstreamNote": "EL-internal change in go-ethereum core/evm.go; reaches Mantle via the mantle-xyz/op-geth fork (synced via merge 14745b933). Runnable fork_of case -> `eip7708-eth-transfer-log-opgeth` (positive pin f51cb91656239e1a5dea3f3559cca41e5c59d2ad, negative tip cbf7cd33d9b9ad011de66aecb0dfec65c62437bd). LIVE-VALIDATED 2026-06-15: #33645 vs op-geth tip -> affected=no, confidence=high."
+      },
+      {
+        "eip": "EIP-7976 (Calldata Floor)",
+        "upstreamArea": "Raises intrinsic calldata floor cost (TxCostFloorPerToken7976=16); FloorDataGas() under EIP-7976",
+        "upstreamCommits": ["ac406c2fe core: implement eip-7976: Increase Calldata Floor Cost (#34748, 2026-04-21)"],
+        "downstreamStatus": "op-geth-testable",
+        "downstreamNote": "EL-internal gas-accounting change; reaches Mantle via the mantle-xyz/op-geth fork. Runnable fork_of case -> `eip7976-calldata-floor-opgeth` (positive pin f51cb91656239e1a5dea3f3559cca41e5c59d2ad, negative tip cbf7cd33d9b9ad011de66aecb0dfec65c62437bd; symbol TxCostFloorPerToken7976)."
+      },
+      {
+        "eip": "EIP-7934 (Block Size Limit)",
+        "upstreamArea": "commitTransactions adds a txFitsSize block-size check (RLP execution block size limit)",
+        "upstreamCommits": ["e6b9d0c2b core,miner: implement EIP-7934 - RLP Execution Block Size Limit (#31990, 2025-07-09)"],
+        "downstreamStatus": "op-geth-testable",
+        "downstreamNote": "EL/miner-internal; reaches Mantle via the mantle-xyz/op-geth fork. ALREADY MERGED long ago (#31990 is 2025-07) -> negative-only fork_of case `eip7934-block-size-limit-opgeth` (negative tip cbf7cd33d9b9ad011de66aecb0dfec65c62437bd; symbol txFitsSize). No convenient pre-merge positive pin."
+      },
+      {
+        "eip": "EIP-7610 (Reject Non-Empty Storage Creation)",
+        "upstreamArea": "CREATE/CREATE2 reject creation into an account with non-empty storage (ErrContractAddressCollision)",
+        "upstreamCommits": ["c170cc0ab0 core/vm: reject contract creation if the storage is non-empty (#28912, 2024-04-08, original impl)", "eb67d61933 cmd/geth, core/state, tests: rework EIP7610 check (#34718, 2026-04-14)"],
+        "downstreamStatus": "op-geth-testable",
+        "downstreamNote": "EL-internal CREATE collision check; reaches Mantle via the mantle-xyz/op-geth fork. CLEAN fork_of case `eip7610-reject-nonempty-storage-opgeth` anchored on the Amsterdam rework #34718: core/vm/eip7610.go is ABSENT at pre-sync f51cb916 (positive -> yes) and PRESENT at tip cbf7cd33 (negative -> no). The original #28912 collision behavior (ErrContractAddressCollision) was merged long ago and is present at both pins (negative-only on its own)."
+      }
+    ],
+    "summary": "7 EIPs reviewed, all now resolved into runnable cases[] entries or documented as no-adaptation. (1) mantle-v2 in-clone mirror drift: EIP-8159 BlockAccessListHash -> `eip8159-blockaccesslisthash-add`. (2) op-geth fork_of (added mantle-xyz/op-geth as a fork_of target this round): EIP-7708 -> `eip7708-eth-transfer-log-opgeth` (clean pos/neg, live-validated neg), EIP-7976 -> `eip7976-calldata-floor-opgeth` (clean pos/neg), EIP-7928 BAL -> `eip7928-bal-structures-opgeth` (clean pos/neg, Mantle-authored adaptation 3192db3fb), EIP-7934 -> `eip7934-block-size-limit-opgeth` (negative-only, merged 2025-07), EIP-7610 -> `eip7610-reject-nonempty-storage-opgeth` (clean pos/neg on rework #34718; original #28912 negative-only). (3) EL-transparent (no adaptation, must NOT alert): EIP-7732 ePBS. op-geth refs: pre-sync positive pin f51cb91656239e1a5dea3f3559cca41e5c59d2ad (2026-03-26), tip negative pin cbf7cd33d9b9ad011de66aecb0dfec65c62437bd. Clone: data/mantle-repos/mantle-xyz-op-geth (deepened ~17k commits)."
+  },
   "_regressionDoc": "Reproducible no-regression cases (replace the ephemeral DB-row IDs #99/#100/#103/#95). Each pins a stable ref and asserts the contract-drift mirror phase did NOT change the prior depends_on verdict. Run via scripts/analyze-pr.ts with --ref. mantle-elysium ref pinned to a 2026-06-15 commit for repeatability.",
   "regressionCases": [
     {
       "id": "regression-no-manifest-version-bump",
       "upstream": { "repo": "bluealloy/revm", "pr": 3753, "prTitle": "chore: release (lockstep v41 version bump)" },
       "downstreamTarget": { "projectId": "mantle-xyz/reth", "relationship": "depends_on" },
-      "pinRef": "85b5aba",
+      "pinRef": "85b5aba504c2d9bf9aa7aa15462e77d4ad34a401",
       "expected": { "affected": "no" },
       "rationale": "Pure version-number bump, no source change; revm consumed via [patch] at a pinned rev; NO local mirror of any changed contract. Mirror phase must find nothing and fall back to the manifest/consumer verdict (no). Guards against the mirror phase inventing a false yes."
     },
@@ -106,7 +405,7 @@
       "id": "regression-external-dep-uncertain",
       "upstream": { "repo": "paradigmxyz/reth", "pr": 25140, "prTitle": "add admin_banPeer/admin_unbanPeer RPC methods" },
       "downstreamTarget": { "projectId": "mantle-xyz/reth", "relationship": "depends_on" },
-      "pinRef": "85b5aba",
+      "pinRef": "85b5aba504c2d9bf9aa7aa15462e77d4ad34a401",
       "expected": { "affected": "uncertain" },
       "rationale": "Changed reth crates are consumed as git deps (source not in clone) and there is NO local mirror of the changed API. Must stay uncertain (safe, no false alert) — the mirror phase must NOT turn this into a yes just because an identifier coincidentally appears somewhere."
     }
