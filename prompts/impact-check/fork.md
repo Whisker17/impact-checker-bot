@@ -161,6 +161,13 @@ field that decides whether a 🚨 alert fires, so judge it strictly and on opera
 When in doubt between two levels, ask: "If this lands and we do nothing, can the chain break or stop
 compiling/running?" If no, it is at most `medium`.
 
+> **Verified stale mirror (deterministic, not your call):** when the pre-analysis reports a STALE LOCAL
+> MIRROR, `severity` and `confidence` are assigned by code, not by you — a consensus/header field with an
+> `rlp:` tag (or on the consensus allowlist) is `critical`; a missing serialized field on the
+> Engine-API/payload exchange boundary is `high`; everything else is `medium`; and `confidence` is `high`
+> because the divergence was read directly from the clone. Your severity/confidence on this path are
+> ignored, so report the verdict honestly and don't try to second-guess the gate.
+
 ---
 
 ## Investigation Strategy

@@ -32,8 +32,9 @@ export interface ContractDelta {
   kind: "field-added" | "tag-changed";
   member: string; // changed field identifier, e.g. "SlotNumber"
   serializedKey: string | null; // wire key, e.g. "slotNumber"
-  expectedTag: string | null; // upstream tag now on the member, e.g. 'json:"slotNumber,omitempty"'
-  oldTag: string | null; // for tag-changed: the prior tag, e.g. 'json:"slotNumber"'
+  expectedTag: string | null; // upstream json token (display), e.g. 'json:"slotNumber,omitempty"'
+  oldTag: string | null; // for tag-changed: the prior json token, e.g. 'json:"slotNumber"'
+  upstreamRawTag: string | null; // FULL upstream raw tag (json + rlp), for consensusEncoded + rlp-aware divergence
   siblingMembers: string[]; // other field identifiers on the contract (stable anchors)
   siblingKeys: string[]; // other serialized keys on the contract
   semanticDomain: SemanticDomain;
@@ -47,7 +48,8 @@ export interface MirrorMatch {
   member: string;
   serializedKey: string | null;
   expectedTag: string | null;
-  observedTag: string | null; // the tag actually on the mirror member
+  observedTag: string | null; // the json token actually on the mirror member (display)
+  observedRawTag: string | null; // the FULL raw tag on the mirror member (json + rlp), for rlp-aware display
   actual: DriftActual;
   matchedBy: "sibling-overlap" | "architecture-path";
   siblingOverlap: number;
@@ -84,7 +86,7 @@ function serializedKeyFromTag(rawTag: string | null): string | null {
   return null;
 }
 
-// Return the json:"..." token (the serialization contract we compare for tag-divergence).
+// Return the json:"..." token (the human-readable serialization key shown in evidence).
 function jsonTagToken(rawTag: string | null): string | null {
   if (!rawTag) return null;
   const m = rawTag.match(/json:"[^"]*"/);
@@ -92,6 +94,29 @@ function jsonTagToken(rawTag: string | null): string | null {
   const serde = rawTag.match(/#?\[?serde\([^)]*\)\]?/);
   if (serde) return serde[0];
   return null;
+}
+
+// Return the rlp:"..." token. RLP is geth's CONSENSUS/block-hash encoding (distinct from json, which
+// is RPC/wire shape), so an rlp tag is the primary signal that a field participates in consensus.
+function rlpTagToken(rawTag: string | null): string | null {
+  if (!rawTag) return null;
+  const m = rawTag.match(/rlp:"[^"]*"/);
+  return m ? m[0] : null;
+}
+
+export function hasRlpTag(rawTag: string | null): boolean {
+  return rlpTagToken(rawTag) !== null;
+}
+
+// The FULL serialization contract used for tag-divergence comparison: json (or serde) token PLUS the
+// rlp token. A change in EITHER counts as a divergence — so an rlp-ONLY upstream tag change (json
+// unchanged) is detected, which a json-token-only comparison would miss. Returns null when neither
+// token is present (an untagged field cannot tag-diverge).
+export function serializationContract(rawTag: string | null): string | null {
+  const j = jsonTagToken(rawTag);
+  const r = rlpTagToken(rawTag);
+  if (j === null && r === null) return null;
+  return `${j ?? ""}${r ? ` ${r}` : ""}`.trim() || null;
 }
 
 function inferDomain(name: string, file: string): SemanticDomain {
@@ -343,9 +368,11 @@ export function extractContractDeltas(diff: string): ContractDelta[] {
     const expectedTag = jsonTagToken(a.field.rawTag);
 
     if (rem) {
-      // same member added & removed -> tag (or type) change
+      // same member added & removed -> tag (or type) change. Compare the FULL serialization contract
+      // (json + rlp) so an rlp-ONLY change (json unchanged) is still detected — that is exactly the
+      // consensus-relevant case a json-token-only comparison would miss.
       const oldTag = jsonTagToken(rem.field.rawTag);
-      if (oldTag !== expectedTag) {
+      if (serializationContract(rem.field.rawTag) !== serializationContract(a.field.rawTag)) {
         deltas.push({
           language: a.lang,
           file: a.file,
@@ -355,6 +382,7 @@ export function extractContractDeltas(diff: string): ContractDelta[] {
           serializedKey: serializedKeyFromTag(a.field.rawTag),
           expectedTag,
           oldTag,
+          upstreamRawTag: a.field.rawTag,
           siblingMembers,
           siblingKeys,
           semanticDomain: inferDomain(a.contract, a.file),
@@ -370,6 +398,7 @@ export function extractContractDeltas(diff: string): ContractDelta[] {
         serializedKey: serializedKeyFromTag(a.field.rawTag),
         expectedTag,
         oldTag: null,
+        upstreamRawTag: a.field.rawTag,
         siblingMembers,
         siblingKeys,
         semanticDomain: inferDomain(a.contract, a.file),
@@ -393,6 +422,7 @@ export function extractContractDeltas(diff: string): ContractDelta[] {
       serializedKey: serializedKeyFromTag(sc.newTag),
       expectedTag: sc.newTag,
       oldTag: sc.oldTag,
+      upstreamRawTag: sc.newTag,
       siblingMembers: [...sib.idents].filter((x) => x !== sc.member),
       siblingKeys: [...sib.keys],
       semanticDomain: inferDomain(sc.contract, sc.file),
@@ -467,10 +497,13 @@ function findCandidateFiles(cloneDir: string, idents: string[], lang: Language):
   return fsWalkFind(cloneDir, idents, lang);
 }
 
-function memberTagInStruct(s: ParsedStruct, member: string): { present: boolean; tag: string | null } {
+function memberTagInStruct(
+  s: ParsedStruct,
+  member: string
+): { present: boolean; tag: string | null; rawTag: string | null } {
   const f = s.fields.find((x) => x.ident === member);
-  if (!f) return { present: false, tag: null };
-  return { present: true, tag: jsonTagToken(f.rawTag) };
+  if (!f) return { present: false, tag: null, rawTag: null };
+  return { present: true, tag: jsonTagToken(f.rawTag), rawTag: f.rawTag };
 }
 
 export interface FindMirrorOptions {
@@ -539,11 +572,15 @@ export function findLocalContractMirrors(
       }
       const matchedBy: MirrorMatch["matchedBy"] = sameName || !archPathMatch ? "sibling-overlap" : "architecture-path";
 
-      const { present, tag } = memberTagInStruct(s, delta.member);
+      const { present, tag, rawTag: mirrorRawTag } = memberTagInStruct(s, delta.member);
       let actual: DriftActual;
       if (!present) {
         actual = "missing";
-      } else if (delta.kind === "tag-changed" && delta.expectedTag && tag !== delta.expectedTag) {
+      } else if (
+        delta.kind === "tag-changed" &&
+        serializationContract(mirrorRawTag) !== serializationContract(delta.upstreamRawTag)
+      ) {
+        // rlp-aware: a divergence in the json OR rlp token counts (not json-only).
         actual = "tag-diverged";
       } else {
         actual = "present";
@@ -558,6 +595,7 @@ export function findLocalContractMirrors(
         serializedKey: delta.serializedKey,
         expectedTag: delta.expectedTag,
         observedTag: tag,
+        observedRawTag: mirrorRawTag,
         actual,
         matchedBy,
         siblingOverlap: overlap,
@@ -580,7 +618,16 @@ export function findLocalContractMirrors(
 export function verifyContractDrift(
   absFile: string,
   lang: Language,
-  cc: { mirror: string; member: string; expectedTag: string | null; observedTag?: string | null; actual: DriftActual }
+  cc: {
+    mirror: string;
+    member: string;
+    expectedTag: string | null;
+    observedTag?: string | null;
+    // FULL upstream raw tag (json + rlp). When provided, tag-divergence is verified rlp-aware via the
+    // serialization contract; otherwise it falls back to the json-token comparison (LLM-emitted checks).
+    expectedRawTag?: string | null;
+    actual: DriftActual;
+  }
 ): { ok: boolean; reason?: string } {
   let content: string;
   try {
@@ -607,9 +654,23 @@ export function verifyContractDrift(
     return { ok: true };
   }
 
-  // tag-diverged: the member must EXIST, actually CARRY a (different) tag, and that tag must NOT equal
+  // tag-diverged: the member must EXIST, actually CARRY a serialization tag, and that tag must NOT match
   // the expected one. A member with no tag, or whose tag already equals expected, is not a divergence.
   if (!present) return { ok: false, reason: `'${cc.member}' absent in ${cc.mirror} (cannot be tag-diverged)` };
+
+  if (cc.expectedRawTag != null) {
+    // rlp-aware path: compare the FULL serialization contract (json + rlp). Detects rlp-only divergence.
+    const realContract = serializationContract(field!.rawTag);
+    if (realContract === null) {
+      return { ok: false, reason: `'${cc.member}' has no serialization tag in ${cc.mirror} — not a tag-divergence` };
+    }
+    if (realContract === serializationContract(cc.expectedRawTag)) {
+      return { ok: false, reason: `'${cc.member}' already matches the expected serialization tag (not diverged)` };
+    }
+    return { ok: true };
+  }
+
+  // Legacy json-token path (LLM-emitted checks without expectedRawTag).
   if (!tag) return { ok: false, reason: `'${cc.member}' has no tag in ${cc.mirror} — not a tag-divergence` };
   if (cc.expectedTag && tag === cc.expectedTag) {
     return { ok: false, reason: `'${cc.member}' already carries the expected tag (not diverged)` };
@@ -622,6 +683,73 @@ export function verifyContractDrift(
 
 export function languageForFile(file: string): Language | null {
   return langForFile(file);
+}
+
+// ----------------------------------------------------------------------------
+// Deterministic severity/confidence for a verified stale mirror
+// See docs/spark/2026-06-16-impact-check-severity-confidence-gate-defect.md.
+// ----------------------------------------------------------------------------
+
+export type Severity = "critical" | "high" | "medium" | "low";
+export type Confidence = "high" | "medium" | "low";
+
+// Known consensus/hash-relevant fields keyed PRECISELY by (upstreamFile :: struct :: member) so a
+// same-named struct in another package cannot match. RLP-tag detection is the primary signal; this is
+// a belt-and-suspenders fallback for fields whose rlp-ness can't be parsed.
+const CONSENSUS_FIELD_ALLOWLIST = new Set<string>([
+  "core/types/block.go::Header::SlotNumber",
+  "core/types/block.go::Header::BlockAccessListHash",
+]);
+
+// Signal A: the drifted member participates in consensus/block-hash encoding.
+export function isConsensusEncoded(delta: ContractDelta, architectureNotes?: string | null): boolean {
+  if (hasRlpTag(delta.upstreamRawTag)) return true;
+  if (CONSENSUS_FIELD_ALLOWLIST.has(`${delta.file}::${delta.enclosingContract}::${delta.member}`)) return true;
+  const notes = (architectureNotes ?? "").toLowerCase();
+  if (notes && notes.includes(delta.file.toLowerCase()) && /(consensus|block hash|header hash|hashing|\brlp\b)/.test(notes)) {
+    return true;
+  }
+  return false;
+}
+
+// A serialized/API field for the apiBoundary signal carries a json or serde tag (the Engine-API /
+// payload exchange is JSON-RPC). An rlp-ONLY tag is consensus encoding, NOT a JSON-RPC API field, so
+// it must NOT make a payload/engine field count as an apiBoundary (per spec §2 Signal B).
+function isSerializedMember(delta: ContractDelta): boolean {
+  return delta.serializedKey !== null || jsonTagToken(delta.upstreamRawTag) !== null;
+}
+
+// Signal B: the divergence breaks a wire/API exchange contract (Engine-API / payload domain) AND the
+// member is actually serialized.
+function isApiBoundary(delta: ContractDelta): boolean {
+  return (delta.semanticDomain === "payload" || delta.semanticDomain === "engine-api") && isSerializedMember(delta);
+}
+
+// Deterministic classification for a clone-VERIFIED stale mirror. No LLM, no I/O. `affected` is already
+// pinned `yes` by the caller; `confidence` is `high` here because the divergence is a fact read from the
+// clone (the consequence-uncertainty lives in `severity`). Evidence verification downstream remains the
+// safety valve that can still drop confidence to `low`. Rule: default `medium`, escalate only on a
+// signal — first match wins (see spec §3).
+export function deriveStaleMirrorClassification(
+  delta: ContractDelta,
+  mirror: MirrorMatch,
+  opts: { architectureNotes?: string | null } = {}
+): { severity: Severity; confidence: Confidence } {
+  const confidence: Confidence = "high";
+  const domain = delta.semanticDomain;
+  const actual = mirror.actual;
+  const consensusEncoded = isConsensusEncoded(delta, opts.architectureNotes);
+  const headerOrConsensus = domain === "header" || domain === "consensus";
+
+  // 1. header/consensus + missing + consensusEncoded -> chain-halt at activation.
+  if (headerOrConsensus && actual === "missing" && consensusEncoded) return { severity: "critical", confidence };
+  // 2. header/consensus + tag-diverged + consensusEncoded (rlp tag diverged) -> consensus encoding shape.
+  if (headerOrConsensus && actual === "tag-diverged" && consensusEncoded) return { severity: "high", confidence };
+  // 3. apiBoundary (payload/engine-api + serialized member) + missing -> breaks the EL<->CL exchange.
+  if (isApiBoundary(delta) && actual === "missing") return { severity: "high", confidence };
+  // 4. everything else -> medium (digest). Includes header json-only display fields, json-only tag
+  //    drift, apiBoundary tag-diverged, non-serialized payload/engine fields, all config/unknown.
+  return { severity: "medium", confidence };
 }
 
 // Backward-compatible single-best accessor (highest sibling overlap, drift as tiebreak).

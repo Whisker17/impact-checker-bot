@@ -34,6 +34,9 @@ export interface AlertContractCheck {
   serializedKey: string | null;
   expectedTag: string | null;
   observedTag: string | null;
+  // Full raw tags (json + rlp); preferred for display so an rlp-only divergence is visible.
+  expectedRawTag?: string | null;
+  observedRawTag?: string | null;
   actual: "missing" | "tag-diverged" | "present";
 }
 
@@ -88,7 +91,9 @@ function buildEvidencePanel(evidence: AlertEvidence[]): LarkElement | null {
     const cc = e.contractCheck;
     const gap = cc
       ? `\n　↳ 镜像 \`${cc.mirror}.${cc.member}\`：${DRIFT_ZH[cc.actual] ?? cc.actual}` +
-        (cc.actual === "tag-diverged" ? `（实际 \`${cc.observedTag}\` ≠ 期望 \`${cc.expectedTag}\`）` : "")
+        (cc.actual === "tag-diverged"
+          ? `（实际 \`${cc.observedRawTag ?? cc.observedTag}\` ≠ 期望 \`${cc.expectedRawTag ?? cc.expectedTag}\`）`
+          : "")
       : "";
     return `**\`${e.file}:${e.lines}\`** — ${e.note}${gap}\n\`\`\`\n${truncateSnippet(e.snippet)}\n\`\`\``;
   });

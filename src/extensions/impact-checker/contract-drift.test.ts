@@ -7,9 +7,15 @@ import {
   findLocalContractMirror,
   findLocalContractMirrors,
   verifyContractDrift,
+  deriveStaleMirrorClassification,
+  isConsensusEncoded,
   parseGoStructs,
   parseRustStructs,
   type ContractDelta,
+  type MirrorMatch,
+  type SemanticDomain,
+  type DriftActual,
+  type Severity,
 } from "./contract-drift";
 
 function tmpRepo(files: Record<string, string>): string {
@@ -202,6 +208,7 @@ type RPCHeader struct {
       serializedKey: "slotNumber",
       expectedTag: 'serde(rename = "slotNumber", skip_serializing_if = "Option::is_none")',
       oldTag: 'serde(rename = "slotNumber")',
+      upstreamRawTag: 'serde(rename = "slotNumber", skip_serializing_if = "Option::is_none")',
       siblingMembers: ["parent_hash", "state_root", "extra_data"],
       siblingKeys: [],
       semanticDomain: "header",
@@ -414,5 +421,192 @@ describe("struct parsers", () => {
     expect(s).toHaveLength(1);
     expect(s[0]!.fields.map((f) => f.ident)).toEqual(["a", "b"]);
     expect(s[0]!.fields[0]!.rawTag).toContain("rename");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Deterministic stale-mirror severity/confidence (spec 2026-06-16)
+// ---------------------------------------------------------------------------
+
+function makeDelta(over: Partial<ContractDelta> = {}): ContractDelta {
+  return {
+    language: "go",
+    file: "core/types/block.go",
+    enclosingContract: "Header",
+    kind: "field-added",
+    member: "SomeField",
+    serializedKey: "someField",
+    expectedTag: 'json:"someField"',
+    oldTag: null,
+    upstreamRawTag: 'json:"someField"',
+    siblingMembers: [],
+    siblingKeys: [],
+    semanticDomain: "header",
+    ...over,
+  };
+}
+function makeMirror(actual: DriftActual): MirrorMatch {
+  return {
+    mirror: "RPCHeader",
+    file: "op-service/sources/types.go",
+    lines: "1-9",
+    snippet: "",
+    member: "SomeField",
+    serializedKey: "someField",
+    expectedTag: 'json:"someField"',
+    observedTag: null,
+    observedRawTag: null,
+    actual,
+    matchedBy: "sibling-overlap",
+    siblingOverlap: 9,
+  };
+}
+const RLP = 'json:"someField,omitempty" rlp:"optional"';
+const JSON_ONLY = 'json:"someField,omitempty"';
+
+describe("deriveStaleMirrorClassification — V1 deterministic mapping (no LLM)", () => {
+  const cases: Array<{ name: string; domain: SemanticDomain; actual: DriftActual; tag: string; sev: Severity }> = [
+    { name: "header + missing + rlp", domain: "header", actual: "missing", tag: RLP, sev: "critical" },
+    { name: "header + missing + json-only", domain: "header", actual: "missing", tag: JSON_ONLY, sev: "medium" },
+    { name: "header + tag-diverged + rlp", domain: "header", actual: "tag-diverged", tag: RLP, sev: "high" },
+    { name: "header + tag-diverged + json-only", domain: "header", actual: "tag-diverged", tag: JSON_ONLY, sev: "medium" },
+    { name: "consensus + missing + rlp", domain: "consensus", actual: "missing", tag: RLP, sev: "critical" },
+    { name: "payload + missing + serialized", domain: "payload", actual: "missing", tag: JSON_ONLY, sev: "high" },
+    { name: "engine-api + missing + serialized", domain: "engine-api", actual: "missing", tag: JSON_ONLY, sev: "high" },
+    { name: "payload + tag-diverged + rlp (apiBoundary escalates missing only)", domain: "payload", actual: "tag-diverged", tag: RLP, sev: "medium" },
+    { name: "config + missing + rlp", domain: "config", actual: "missing", tag: RLP, sev: "medium" },
+    { name: "unknown + missing + rlp", domain: "unknown", actual: "missing", tag: RLP, sev: "medium" },
+  ];
+  for (const c of cases) {
+    it(`${c.name} -> ${c.sev}`, () => {
+      const delta = makeDelta({ semanticDomain: c.domain, upstreamRawTag: c.tag, serializedKey: "someField" });
+      const cls = deriveStaleMirrorClassification(delta, makeMirror(c.actual));
+      expect(cls.severity).toBe(c.sev);
+      expect(cls.confidence).toBe("high"); // verified divergence is always high-confidence
+    });
+  }
+
+  it("payload + missing + NON-serialized field -> medium (not high)", () => {
+    const delta = makeDelta({ semanticDomain: "payload", serializedKey: null, upstreamRawTag: null, expectedTag: null });
+    expect(deriveStaleMirrorClassification(delta, makeMirror("missing")).severity).toBe("medium");
+  });
+
+  it("payload + missing + RLP-ONLY tag (no json/serde) -> medium (rlp is consensus encoding, NOT an API field)", () => {
+    const delta = makeDelta({
+      semanticDomain: "payload",
+      serializedKey: null, // no json/serde key
+      expectedTag: null,
+      upstreamRawTag: 'rlp:"optional"', // rlp-only -> consensusEncoded, but NOT an apiBoundary field
+    });
+    expect(deriveStaleMirrorClassification(delta, makeMirror("missing")).severity).toBe("medium");
+  });
+
+  it("header + missing + json-only but on the consensus allowlist -> critical", () => {
+    const delta = makeDelta({
+      file: "core/types/block.go",
+      enclosingContract: "Header",
+      member: "SlotNumber",
+      upstreamRawTag: 'json:"slotNumber"', // no rlp tag — allowlist must carry it
+    });
+    expect(isConsensusEncoded(delta)).toBe(true);
+    expect(deriveStaleMirrorClassification(delta, makeMirror("missing")).severity).toBe("critical");
+  });
+
+  it("same struct/member name in a DIFFERENT file is NOT on the allowlist (file-keyed)", () => {
+    const delta = makeDelta({
+      file: "some/other/pkg/types.go",
+      enclosingContract: "Header",
+      member: "SlotNumber",
+      upstreamRawTag: 'json:"slotNumber"',
+    });
+    expect(isConsensusEncoded(delta)).toBe(false);
+    expect(deriveStaleMirrorClassification(delta, makeMirror("missing")).severity).toBe("medium");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// V1b — rlp-ONLY tag drift must be detectable (json unchanged)
+// ---------------------------------------------------------------------------
+
+const GO_RLP_ONLY_TAG_CHANGE_DIFF = `diff --git a/core/types/block.go b/core/types/block.go
+--- a/core/types/block.go
++++ b/core/types/block.go
+@@ -40,7 +40,7 @@ type Header struct {
+ \tParentHash common.Hash \`json:"parentHash"\`
+ \tStateRoot  common.Hash \`json:"stateRoot"\`
+-\tSlotNumber *uint64     \`json:"slotNumber" rlp:"-"\`
++\tSlotNumber *uint64     \`json:"slotNumber" rlp:"optional"\`
+ \tExtra      []byte      \`json:"extraData"\`
+`;
+
+describe("extractContractDeltas — V1b rlp-only tag drift", () => {
+  it("detects an rlp-ONLY tag change as tag-changed (json token unchanged) with consensusEncoded", () => {
+    const d = extractContractDeltas(GO_RLP_ONLY_TAG_CHANGE_DIFF);
+    expect(d).toHaveLength(1);
+    expect(d[0]!.kind).toBe("tag-changed");
+    expect(d[0]!.member).toBe("SlotNumber");
+    // json token is unchanged — a json-only comparison would have MISSED this divergence.
+    expect(d[0]!.expectedTag).toBe('json:"slotNumber"');
+    expect(d[0]!.oldTag).toBe('json:"slotNumber"');
+    // the rlp tag is captured on the raw tag, so consensusEncoded fires.
+    expect(d[0]!.upstreamRawTag).toContain('rlp:"optional"');
+    expect(isConsensusEncoded(d[0]!)).toBe(true);
+    expect(deriveStaleMirrorClassification(d[0]!, makeMirror("tag-diverged")).severity).toBe("high");
+  });
+
+  it("findLocalContractMirrors classifies an rlp-only divergence as tag-diverged", () => {
+    const [delta] = extractContractDeltas(GO_RLP_ONLY_TAG_CHANGE_DIFF);
+    // mirror still carries the OLD rlp tag (rlp:"-"); json matches upstream.
+    const dir = repo({
+      "op-service/sources/types.go": `package x
+type RPCHeader struct {
+\tParentHash common.Hash \`json:"parentHash"\`
+\tStateRoot  common.Hash \`json:"stateRoot"\`
+\tSlotNumber *uint64     \`json:"slotNumber" rlp:"-"\`
+\tExtra      []byte      \`json:"extraData"\`
+}`,
+    });
+    const m = findLocalContractMirror(dir, delta!);
+    expect(m).not.toBeNull();
+    expect(m!.mirror).toBe("RPCHeader");
+    expect(m!.actual).toBe("tag-diverged");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// verifyContractDrift — rlp-aware tag divergence (expectedRawTag path)
+// ---------------------------------------------------------------------------
+
+describe("verifyContractDrift — rlp-aware tag divergence", () => {
+  const goFile = (rlp: string) => `package x
+type RPCHeader struct {
+\tParentHash common.Hash \`json:"parentHash"\`
+\tSlotNumber *uint64     \`json:"slotNumber" ${rlp}\`
+}`;
+
+  it("ACCEPTS when the real mirror rlp tag differs from the expected upstream rlp tag", () => {
+    const dir = repo({ "types.go": goFile('rlp:"-"') });
+    const res = verifyContractDrift(join(dir, "types.go"), "go", {
+      mirror: "RPCHeader",
+      member: "SlotNumber",
+      expectedTag: 'json:"slotNumber"',
+      observedTag: 'json:"slotNumber"',
+      expectedRawTag: 'json:"slotNumber" rlp:"optional"',
+      actual: "tag-diverged",
+    });
+    expect(res.ok).toBe(true);
+  });
+
+  it("REJECTS when the real mirror already matches the expected rlp tag (not diverged)", () => {
+    const dir = repo({ "types.go": goFile('rlp:"optional"') });
+    const res = verifyContractDrift(join(dir, "types.go"), "go", {
+      mirror: "RPCHeader",
+      member: "SlotNumber",
+      expectedTag: 'json:"slotNumber"',
+      observedTag: 'json:"slotNumber"',
+      expectedRawTag: 'json:"slotNumber" rlp:"optional"',
+      actual: "tag-diverged",
+    });
+    expect(res.ok).toBe(false);
   });
 });

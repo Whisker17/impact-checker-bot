@@ -11,6 +11,7 @@ import { syncTarget } from "../../extensions/impact-checker/clone-manager";
 import type { CloneSyncState, CloneManagerOptions } from "../../extensions/impact-checker/clone-manager";
 import { runImpactCheck } from "../../extensions/impact-checker/checker";
 import type { CheckerInput, ImpactCheckVerdict } from "../../extensions/impact-checker/checker";
+import type { Stage1CloneState } from "../../extensions/impact-checker/fork-gate";
 import { renderAlertCardZh } from "../../extensions/impact-checker/alert-card";
 import { sendCard } from "../../extensions/lark-dispatcher/webhook";
 import type { LarkWebhookResponse } from "../../extensions/lark-dispatcher/webhook";
@@ -106,6 +107,40 @@ async function syncUniqueTargets(
   }
 
   return cloneStates;
+}
+
+const MANTLE_V2_PROJECT_ID = "mantle-xyz/mantle-v2";
+
+// Resolve a TRUSTED-current mantle-v2 stage-1 clone state for the fork-gate detector's option B (it can
+// only establish a SAFE negative — "not a stage-1 operational dependency" — from a freshly-synced clone
+// on the configured branch). Reuse the clone synced this run if present; otherwise sync it once
+// (best-effort). On any failure, return undefined so fork-gate B falls back to UNKNOWN (no cap).
+async function resolveStage1CloneStates(
+  mantleConfig: MantleConfig,
+  cloneStates: Map<string, CloneSyncState>,
+  cloneOpts: CloneManagerOptions,
+  syncTargetFn: typeof syncTarget
+): Promise<{ mantleV2?: Stage1CloneState } | undefined> {
+  const target = findMantleTarget(mantleConfig, MANTLE_V2_PROJECT_ID);
+  if (!target?.repoUrl || !target.branch) return undefined;
+  let state = cloneStates.get(MANTLE_V2_PROJECT_ID);
+  if (!state?.available) {
+    try {
+      state = await syncTargetFn(target, cloneOpts);
+    } catch {
+      return undefined;
+    }
+  }
+  if (!state?.available) return undefined;
+  return {
+    mantleV2: {
+      cloneDir: state.cloneDir,
+      configuredBranch: target.branch,
+      commitHash: state.commitHash,
+      lastFetchAt: state.lastFetchAt,
+      syncedThisRun: true,
+    },
+  };
 }
 
 function writeVerdictSuccess(
@@ -244,6 +279,8 @@ export async function execute(ctx: PipelineContext, deps?: ImpactCheckStageDeps)
       maxCloneDiskGB: impactCheckConfig.maxCloneDiskGB,
     };
     const cloneStates = await syncUniqueTargets(pendingRows, mantleConfig, cloneOpts, syncTargetFn);
+    // Trusted mantle-v2 stage-1 context for the fork-gate detector (option B). Resolved once per run.
+    const stage1CloneStates = await resolveStage1CloneStates(mantleConfig, cloneStates, cloneOpts, syncTargetFn);
 
     // 5. Process pending rows serially
     let itemsProcessed = 0;
@@ -313,6 +350,7 @@ export async function execute(ctx: PipelineContext, deps?: ImpactCheckStageDeps)
         analyzerSummary: prAnalysis.summary
           ? { summary: prAnalysis.summary, technicalDetail: prAnalysis.technical_detail ?? "" }
           : null,
+        stage1CloneStates,
       };
 
       try {

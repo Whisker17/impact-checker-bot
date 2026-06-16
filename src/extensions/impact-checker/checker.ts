@@ -9,7 +9,8 @@ import { withLLMRetry } from "../analyzer/llm-retry";
 import { truncateDiff } from "../analyzer/diff-truncator";
 import { makeAgentTools, fencePathToCloneDir } from "./agent-tools";
 import { getCheckInstructions } from "./strategies";
-import { extractContractDeltas, findLocalContractMirrors, enrichDeltaFromSource, verifyContractDrift, languageForFile } from "./contract-drift";
+import { extractContractDeltas, findLocalContractMirrors, enrichDeltaFromSource, verifyContractDrift, languageForFile, deriveStaleMirrorClassification, serializationContract } from "./contract-drift";
+import { detectForkGate, type Stage1CloneState } from "./fork-gate";
 import type { ContractDelta, MirrorMatch } from "./contract-drift";
 
 const PROMPT_VERSION = "v1.0-fork-forensic";
@@ -71,8 +72,12 @@ export const VerdictSchema = z.object({
           mirror: z.string(), // local struct name, e.g. "RPCHeader"
           member: z.string(), // changed upstream member, e.g. "SlotNumber"
           serializedKey: z.string().nullable(),
-          expectedTag: z.string().nullable(), // upstream tag, e.g. 'json:"slotNumber,omitempty"'
-          observedTag: z.string().nullable(), // tag actually on the mirror member
+          expectedTag: z.string().nullable(), // upstream json token, e.g. 'json:"slotNumber,omitempty"'
+          observedTag: z.string().nullable(), // json token actually on the mirror member
+          // Full raw tags (json + rlp); set by the deterministic override so the verifier and the card
+          // can show rlp-aware divergence. Optional (LLM-emitted checks omit them).
+          expectedRawTag: z.string().nullable().optional(),
+          observedRawTag: z.string().nullable().optional(),
           actual: z.enum(["missing", "tag-diverged", "present"]),
         })
         .nullable()
@@ -122,6 +127,10 @@ export interface CheckerInput {
   };
   upstreamPR: UpstreamPRInfo;
   analyzerSummary: AnalyzerSummary | null;
+  // Optional trusted stage-1 clone context (set by the pipeline AFTER syncTarget refreshed the
+  // configured branch) so the fork-gate detector can establish a SAFE negative on the fork_of path.
+  // Absent → fork-gate B falls back to UNKNOWN (no cap). See fork-gate.ts.
+  stage1CloneStates?: { mantleV2?: Stage1CloneState };
 }
 
 // Exported for testing
@@ -134,7 +143,8 @@ interface CheckerDeps {
   // Injectable for testing — avoids dependency on module-level settings state
   settings?: {
     llm: { model: string; baseUrl: string; apiKey: string; maxTokensPerCall: number; diffTokenBudget: number; maxManifestEntries: number };
-    impactCheck?: { maxStepsPerCheck?: number; maxCostPerCheck?: number };
+    // clonesDir lets the fork-gate detector locate the sibling mantle-v2 clone for option B.
+    impactCheck?: { maxStepsPerCheck?: number; maxCostPerCheck?: number; clonesDir?: string };
   };
 }
 
@@ -263,7 +273,7 @@ export async function buildContractDriftBlock(input: CheckerInput): Promise<{
   const secondary = staleFindings.filter((f) => f !== stalePrimary);
   if (stalePrimary) {
     lines.push(
-      "⚠️ STALE LOCAL MIRROR DETECTED — the target keeps its own copy of an upstream contract that is now out of sync. This is a real adaptation gap: you MUST report `affected: \"yes\"`, describe the gap in `summary`, and emit `code_evidence` citing the FULL enclosing mirror struct with the `contractCheck` object shown. Severity for additive/optional compatibility fields is `medium` (digest), unless the field is on a consensus/parse-critical path."
+      "⚠️ STALE LOCAL MIRROR DETECTED — the target keeps its own copy of an upstream contract that is now out of sync. This is a real adaptation gap: you MUST report `affected: \"yes\"`, describe the gap in `summary`, and emit `code_evidence` citing the FULL enclosing mirror struct with the `contractCheck` object shown. NOTE: for a verified stale mirror, severity and confidence are assigned DETERMINISTICALLY by code (consensus/header RLP fields = critical, Engine-API/payload exchange fields = high, everything else = medium); your severity/confidence values are not used on this path, so do not agonize over them."
     );
     lines.push(renderStale(stalePrimary) + `\nCite this struct:\n\`\`\`\n${stalePrimary.mirror!.snippet.slice(0, 1200)}\n\`\`\``);
   } else if (primary && primary.mirror!.actual === "present") {
@@ -411,6 +421,7 @@ function verifyEvidence(
           member: cc.member,
           expectedTag: cc.expectedTag,
           observedTag: cc.observedTag,
+          expectedRawTag: cc.expectedRawTag ?? null,
           actual: cc.actual,
         });
         if (!res.ok) failures.push(`contractCheck verification failed for ${cc.mirror}.${cc.member}: ${res.reason}`);
@@ -707,9 +718,16 @@ export async function runImpactCheck(
   if (stalePrimary && stalePrimary.mirror) {
     const m = stalePrimary.mirror;
     rawVerdict.affected = "yes";
-    if (rawVerdict.severity === "low") rawVerdict.severity = "medium";
     rawVerdict.evidenceKind = "code_evidence";
-    if (rawVerdict.confidence === "low") rawVerdict.confidence = "medium";
+    // Severity and confidence are DETERMINISTIC for a clone-verified stale mirror — the LLM's (jittery)
+    // values are NOT consulted on this path. confidence=high because the divergence is a fact read from
+    // the clone; the consequence-uncertainty is carried by severity. Evidence verification below remains
+    // the safety valve that can still drop confidence to "low" if the contractCheck fails to re-verify.
+    const cls = deriveStaleMirrorClassification(stalePrimary.delta, m, {
+      architectureNotes: input.target.architectureNotes,
+    });
+    rawVerdict.severity = cls.severity;
+    rawVerdict.confidence = cls.confidence;
     // Use ONLY the deterministic finding as evidence (ground truth read from the clone). Replacing the
     // LLM's evidence here means a bogus LLM-supplied contractCheck cannot ride through verification; the
     // injected item is then validated by verifyEvidence below like any other.
@@ -725,6 +743,8 @@ export async function runImpactCheck(
           serializedKey: stalePrimary.delta.serializedKey,
           expectedTag: m.expectedTag,
           observedTag: m.observedTag,
+          expectedRawTag: stalePrimary.delta.upstreamRawTag,
+          observedRawTag: m.observedRawTag,
           actual: m.actual,
         },
       },
@@ -734,14 +754,18 @@ export async function runImpactCheck(
     // could fire a misleading alert. These deterministic fields describe the mirror gap directly.
     rawVerdict.impactType = m.actual === "missing" ? "breaking_change" : "behavior_change";
     // Plain-language summary — a Mantle engineer should get it without knowing the term "contract drift".
+    // For tag divergence, show the FULL serialization contract (json + rlp) so an rlp-only drift is
+    // visible — `m.observedTag`/`m.expectedTag` are json-only and would misleadingly read as identical.
+    const observedFull = serializationContract(m.observedRawTag) ?? m.observedTag ?? "(无)";
+    const expectedFull = serializationContract(stalePrimary.delta.upstreamRawTag) ?? m.expectedTag ?? "(无)";
     rawVerdict.summary =
       m.actual === "missing"
         ? `Mantle 在下游手写维护了一份上游 \`${stalePrimary.delta.enclosingContract}\` 的副本 \`${m.mirror}\`（${m.file}）。上游这次给 \`${stalePrimary.delta.enclosingContract}\` 新增了 \`${stalePrimary.delta.member}\` 字段,但下游这份副本还没跟上、缺了该字段,两边已经对不上。如果不补,用这份旧副本解析/构造数据时会丢掉 \`${stalePrimary.delta.member}\`,导致与上游不一致。`
-        : `Mantle 下游手写的上游 \`${stalePrimary.delta.enclosingContract}\` 副本 \`${m.mirror}\`（${m.file}）里,\`${stalePrimary.delta.member}\` 的序列化标签和上游对不上了（下游 \`${m.observedTag}\`,上游 \`${m.expectedTag}\`）。不一致会导致序列化/反序列化的 JSON 形态与上游/对端不同。`;
+        : `Mantle 下游手写的上游 \`${stalePrimary.delta.enclosingContract}\` 副本 \`${m.mirror}\`（${m.file}）里,\`${stalePrimary.delta.member}\` 的序列化标签和上游对不上了（下游 \`${observedFull}\`,上游 \`${expectedFull}\`）。不一致会导致序列化/反序列化(含 RLP 共识编码)的形态与上游/对端不同。`;
     rawVerdict.recommendedAction =
       m.actual === "missing"
         ? `在 ${m.file} 的 \`${m.mirror}\` 里补上 \`${stalePrimary.delta.member}\` 字段(并在相关构造/转换处透传),让它跟上游 \`${stalePrimary.delta.enclosingContract}\` 保持一致。`
-        : `把 ${m.file} 中 \`${m.mirror}.${stalePrimary.delta.member}\` 的序列化标签改成与上游一致(\`${m.expectedTag}\`)。`;
+        : `把 ${m.file} 中 \`${m.mirror}.${stalePrimary.delta.member}\` 的序列化标签从 \`${observedFull}\` 改成与上游一致(\`${expectedFull}\`)。`;
     writeAuditEntry(auditPath, {
       type: "stale_mirror_override",
       mirror: m.mirror,
@@ -749,6 +773,37 @@ export async function runImpactCheck(
       member: stalePrimary.delta.member,
       actual: m.actual,
     });
+  }
+
+  // Fork-gate cap (deterministic): on the fork_of path with NO contract-mirror drift, a FULLY fork-gated
+  // EVM feature behind a NOT-YET-activated fork — and NOT a stage-1 operational dependency — cannot break
+  // Mantle until Mantle deliberately activates the fork (stage-2 work). Cap severity to medium so it
+  // routes to digest instead of a 🚨 alert. Only downward; `affected` is unchanged. The header/struct
+  // cases stay critical because they take the stale-mirror path above (stalePrimary !== null).
+  // See docs/spark/2026-06-16-impact-check-fork-gate-blindness.md.
+  if (
+    stalePrimary === null &&
+    input.relationship.relationship === "fork_of" &&
+    rawVerdict.affected === "yes" &&
+    (rawVerdict.severity === "critical" || rawVerdict.severity === "high") &&
+    input.upstreamPR.diffStatus === "available" &&
+    input.upstreamPR.diffRaw
+  ) {
+    const fg = detectForkGate(input.upstreamPR.diffRaw, {
+      cloneDir: input.cloneState.cloneDir,
+      clonesDir: settings.impactCheck?.clonesDir,
+      stage1CloneStates: input.stage1CloneStates,
+      architectureNotes: input.target.architectureNotes,
+    });
+    if (fg.fullyForkGated && fg.targetActivated === false) {
+      const cappedFrom = rawVerdict.severity;
+      rawVerdict.severity = "medium";
+      rawVerdict.recommendedAction =
+        `这是一个受未激活 fork（${fg.fork}）门控的 EVM 特性改动:阶段一不进入该代码路径,不影响 Mantle 当前运行,无需紧急处理。待 Mantle 激活对应 fork(阶段二)时随上游代码合并并配套验证即可。(原 LLM 判定严重性 ${cappedFrom},已按 fork-gate 规则降为 medium 进 digest。)`;
+      writeAuditEntry(auditPath, { type: "fork_gate_cap", fork: fg.fork, cappedFrom, reason: fg.reason });
+    } else {
+      writeAuditEntry(auditPath, { type: "fork_gate_no_cap", reason: fg.reason });
+    }
   }
 
   // Evidence verification for code_evidence (validates the deterministic contractCheck above too — no

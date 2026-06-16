@@ -7,6 +7,7 @@ import {
   existsSync,
 } from "fs";
 import { join } from "path";
+import { execFileSync } from "child_process";
 import type { CheckerInput } from "./checker";
 
 const TMP_DIR = join(import.meta.dir, "__test-tmp-checker__");
@@ -599,5 +600,288 @@ describe("runImpactCheck — audit trace", () => {
     const types = lines.map((l: any) => l.type);
     expect(types).toContain("check_start");
     expect(types).toContain("verdict");
+  });
+});
+
+// ─── Deterministic stale-mirror severity/confidence (spec 2026-06-16) ──────────
+
+describe("runImpactCheck — deterministic stale-mirror classification", () => {
+  const STALE_DIR = join(TMP_DIR, "stale-clone");
+  const SYNCED_DIR = join(TMP_DIR, "synced-clone");
+
+  // Upstream adds Header.SlotNumber with an rlp tag (consensus-encoded).
+  const HEADER_SLOTNUM_DIFF =
+    "diff --git a/core/types/block.go b/core/types/block.go\n" +
+    "--- a/core/types/block.go\n" +
+    "+++ b/core/types/block.go\n" +
+    "@@ -100,6 +100,7 @@ type Header struct {\n" +
+    ' \tParentHash common.Hash `json:"parentHash"`\n' +
+    ' \tStateRoot  common.Hash `json:"stateRoot"`\n' +
+    '+\tSlotNumber *uint64     `json:"slotNumber" rlp:"optional"`\n' +
+    ' \tExtra      []byte      `json:"extraData"`\n';
+
+  const mirror = (withSlot: boolean) =>
+    "package sources\n" +
+    "type RPCHeader struct {\n" +
+    '\tParentHash common.Hash `json:"parentHash"`\n' +
+    '\tStateRoot  common.Hash `json:"stateRoot"`\n' +
+    (withSlot ? '\tSlotNumber *uint64     `json:"slotNumber" rlp:"optional"`\n' : "") +
+    '\tExtra      []byte      `json:"extraData"`\n' +
+    "}\n";
+
+  beforeAll(() => {
+    mkdirSync(join(STALE_DIR, "op-service/sources"), { recursive: true });
+    writeFileSync(join(STALE_DIR, "op-service/sources/types.go"), mirror(false));
+    mkdirSync(join(SYNCED_DIR, "op-service/sources"), { recursive: true });
+    writeFileSync(join(SYNCED_DIR, "op-service/sources/types.go"), mirror(true));
+  });
+
+  // The LLM hedges (uncertain/low) — the deterministic override must WIN.
+  const WEAK_VERDICT = {
+    affected: "uncertain",
+    severity: "low",
+    impactType: "not_affected",
+    evidenceKind: "reasoning_based",
+    evidence: [],
+    confidence: "low",
+    summary: "Unsure whether the fork is affected.",
+    recommendedAction: "Manual review.",
+  };
+
+  it("V2: stale consensus-header mirror (missing rlp field) -> critical / high / affected=yes (alerts)", async () => {
+    const { runImpactCheck } = await import("./checker");
+    const verdict = await runImpactCheck(
+      makeInput({
+        cloneState: { cloneDir: STALE_DIR, commitHash: "stale", lastFetchAt: "2026-06-16T00:00:00Z" },
+        upstreamPR: { title: "add SlotNumber", body: null, diffRaw: HEADER_SLOTNUM_DIFF, diffStatus: "available" },
+      }),
+      {
+        settings: FAKE_SETTINGS as any,
+        generateTextFn: makeFakeGenerateText() as any,
+        generateObjectFn: makeFakeGenerateObject(WEAK_VERDICT) as any,
+      }
+    );
+    // Override wins over the LLM's hedge; deterministic classifier rates it critical/high.
+    expect(verdict.affected).toBe("yes");
+    expect(verdict.severity).toBe("critical");
+    expect(verdict.confidence).toBe("high");
+    expect(verdict.evidenceVerificationFailed).toBe(false); // the injected contractCheck re-verifies
+    const passesGate = verdict.affected === "yes" && verdict.confidence === "high" && ["critical", "high"].includes(verdict.severity);
+    expect(passesGate).toBe(true);
+  });
+
+  it("synced mirror (field already present) -> override does NOT fire, no false critical alert", async () => {
+    const { runImpactCheck } = await import("./checker");
+    const verdict = await runImpactCheck(
+      makeInput({
+        cloneState: { cloneDir: SYNCED_DIR, commitHash: "synced", lastFetchAt: "2026-06-16T00:00:00Z" },
+        upstreamPR: { title: "add SlotNumber", body: null, diffRaw: HEADER_SLOTNUM_DIFF, diffStatus: "available" },
+      }),
+      {
+        settings: FAKE_SETTINGS as any,
+        generateTextFn: makeFakeGenerateText() as any,
+        generateObjectFn: makeFakeGenerateObject(WEAK_VERDICT) as any,
+      }
+    );
+    const wouldAlert = verdict.affected === "yes" && verdict.confidence === "high" && ["critical", "high"].includes(verdict.severity);
+    expect(wouldAlert).toBe(false); // synced mirror must not produce a 🚨
+  });
+
+  it("V5: override pins confidence=high, but a failed evidence re-verification drops it to low (no alert)", async () => {
+    const { runImpactCheck } = await import("./checker");
+    const V5_DIR = join(TMP_DIR, "v5-clone");
+    mkdirSync(join(V5_DIR, "op-service/sources"), { recursive: true });
+    // Pre-pass reads the STALE mirror (missing SlotNumber) -> stalePrimary fires, override will pin high.
+    writeFileSync(join(V5_DIR, "op-service/sources/types.go"), mirror(false));
+
+    // The verdict step runs AFTER the pre-pass but BEFORE evidence verification. Mutate the clone here so
+    // the field is actually PRESENT by verify time -> the deterministic "missing" contractCheck fails to
+    // re-verify, and confidence must be dropped to low regardless of the override's high.
+    const mutatingGenerateObject = mock(async (_opts: any) => {
+      writeFileSync(join(V5_DIR, "op-service/sources/types.go"), mirror(true));
+      return { object: WEAK_VERDICT, usage: { inputTokens: 200, outputTokens: 100 } };
+    });
+
+    const verdict = await runImpactCheck(
+      makeInput({
+        cloneState: { cloneDir: V5_DIR, commitHash: "v5", lastFetchAt: "2026-06-16T00:00:00Z" },
+        upstreamPR: { title: "add SlotNumber", body: null, diffRaw: HEADER_SLOTNUM_DIFF, diffStatus: "available" },
+      }),
+      {
+        settings: FAKE_SETTINGS as any,
+        generateTextFn: makeFakeGenerateText() as any,
+        generateObjectFn: mutatingGenerateObject as any,
+      }
+    );
+
+    expect(verdict.affected).toBe("yes"); // override still asserts the divergence it observed
+    expect(verdict.evidenceVerificationFailed).toBe(true);
+    expect(verdict.confidence).toBe("low"); // pinned high is SUBORDINATE to verification
+    const wouldAlert = verdict.confidence === "high" && ["critical", "high"].includes(verdict.severity);
+    expect(wouldAlert).toBe(false);
+  });
+
+  it("rlp-only tag drift: summary shows the rlp difference (not misleadingly-equal json tags)", async () => {
+    const { runImpactCheck } = await import("./checker");
+    const RLP_DIR = join(TMP_DIR, "rlp-drift-clone");
+    mkdirSync(join(RLP_DIR, "op-service/sources"), { recursive: true });
+    // mirror carries the OLD rlp tag (rlp:"-"); json matches upstream.
+    writeFileSync(
+      join(RLP_DIR, "op-service/sources/types.go"),
+      "package sources\n" +
+        "type RPCHeader struct {\n" +
+        '\tParentHash common.Hash `json:"parentHash"`\n' +
+        '\tStateRoot  common.Hash `json:"stateRoot"`\n' +
+        '\tSlotNumber *uint64     `json:"slotNumber" rlp:"-"`\n' +
+        '\tExtra      []byte      `json:"extraData"`\n' +
+        "}\n"
+    );
+    // Upstream changes ONLY the rlp tag (json:"slotNumber" stays the same).
+    const RLP_ONLY_DIFF =
+      "diff --git a/core/types/block.go b/core/types/block.go\n" +
+      "--- a/core/types/block.go\n+++ b/core/types/block.go\n" +
+      "@@ -100,7 +100,7 @@ type Header struct {\n" +
+      ' \tParentHash common.Hash `json:"parentHash"`\n' +
+      ' \tStateRoot  common.Hash `json:"stateRoot"`\n' +
+      '-\tSlotNumber *uint64     `json:"slotNumber" rlp:"-"`\n' +
+      '+\tSlotNumber *uint64     `json:"slotNumber" rlp:"optional"`\n' +
+      ' \tExtra      []byte      `json:"extraData"`\n';
+
+    const verdict = await runImpactCheck(
+      makeInput({
+        cloneState: { cloneDir: RLP_DIR, commitHash: "rlp", lastFetchAt: "2026-06-16T00:00:00Z" },
+        upstreamPR: { title: "make SlotNumber rlp optional", body: null, diffRaw: RLP_ONLY_DIFF, diffStatus: "available" },
+      }),
+      {
+        settings: FAKE_SETTINGS as any,
+        generateTextFn: makeFakeGenerateText() as any,
+        generateObjectFn: makeFakeGenerateObject(WEAK_VERDICT) as any,
+      }
+    );
+
+    expect(verdict.affected).toBe("yes");
+    // The summary must surface the actual rlp divergence, not a misleading "json == json".
+    expect(verdict.summary).toContain('rlp:"-"');
+    expect(verdict.summary).toContain('rlp:"optional"');
+  });
+});
+
+// ─── Fork-gate severity cap on the fork_of path (spec 2026-06-16) ──────────────
+
+describe("runImpactCheck — fork-gate cap", () => {
+  // A fully fork-gated additive EVM feature (no struct mirror, new specific symbol, IsAmsterdam-guarded).
+  const DIFF_7708 =
+    "diff --git a/core/evm.go b/core/evm.go\n--- a/core/evm.go\n+++ b/core/evm.go\n" +
+    "@@ -10,4 +10,8 @@ func Transfer() {\n" +
+    "-func Transfer(db vm.StateDB, amount *uint256.Int) {\n" +
+    "+func Transfer(db vm.StateDB, amount *uint256.Int, rules *params.Rules) {\n" +
+    "+\tif rules.IsAmsterdam && !amount.IsZero() {\n" +
+    "+\t\tdb.EmitLogsForBurnAccounts()\n" +
+    "+\t}\n" +
+    " \tdb.SubBalance(amount)\n" +
+    "diff --git a/params/protocol_params.go b/params/protocol_params.go\n" +
+    "--- a/params/protocol_params.go\n+++ b/params/protocol_params.go\n@@ -1,1 +1,2 @@\n" +
+    '+\tEthTransferLogEvent = common.HexToHash("0xddf252ad")\n';
+
+  const FORK_VERDICT = {
+    affected: "yes",
+    severity: "critical",
+    impactType: "behavior_change",
+    evidenceKind: "reasoning_based",
+    evidence: [],
+    confidence: "high",
+    summary: "Fork lacks the upstream EVM change.",
+    recommendedAction: "Merge upstream.",
+  };
+
+  const forkRel = { source: "ethereum/go-ethereum", targets: ["test-org/test-fork"], relationship: "fork_of" as const, reason: "fork" };
+
+  // git clone with params/config.go (for targetActivated) + op-batcher (for the stage-1 grep).
+  function gitClone(sub: string, files: Record<string, string>): { dir: string; branch: string; head: string } {
+    const dir = join(TMP_DIR, sub);
+    for (const [rel, content] of Object.entries(files)) {
+      mkdirSync(join(dir, rel, ".."), { recursive: true });
+      writeFileSync(join(dir, rel), content);
+    }
+    const g = (args: string[]) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+    g(["init", "-q"]);
+    g(["config", "user.email", "t@t.t"]);
+    g(["config", "user.name", "t"]);
+    g(["add", "."]);
+    g(["commit", "-q", "-m", "x"]);
+    return { dir, branch: g(["rev-parse", "--abbrev-ref", "HEAD"]).trim(), head: g(["rev-parse", "HEAD"]).trim() };
+  }
+  const trusted = (c: { dir: string; branch: string; head: string }) => ({
+    mantleV2: { cloneDir: c.dir, configuredBranch: c.branch, commitHash: c.head, lastFetchAt: "x", syncedThisRun: true as const },
+  });
+
+  const CONFIG_INACTIVE = "package params\ntype ChainConfig struct {\n\tAmsterdamTime *uint64\n\tMantleElysiumTime *uint64\n}\n";
+  const CONFIG_ACTIVE = "package params\nfunc apply(cfg *ChainConfig) {\n\tcfg.AmsterdamTime = newUint64(100)\n}\n";
+  const BATCHER_CLEAN = "package batcher\nfunc send() { _ = core.FloorDataGas }\n"; // no EthTransferLogEvent
+
+  async function run(cloneFiles: Record<string, string>) {
+    const { runImpactCheck } = await import("./checker");
+    const c = gitClone("fg-" + Math.random().toString(36).slice(2), { ...cloneFiles, "op-batcher/driver.go": BATCHER_CLEAN });
+    return runImpactCheck(
+      {
+        ...makeInput({
+          relationship: forkRel,
+          cloneState: { cloneDir: c.dir, commitHash: c.head, lastFetchAt: "x" },
+          upstreamPR: { title: "EVM feature", body: null, diffRaw: DIFF_7708, diffStatus: "available" },
+        }),
+        stage1CloneStates: trusted(c),
+      } as any,
+      // Clone the verdict per call: runImpactCheck mutates rawVerdict in place (fine in prod — each
+      // gateway call returns a fresh object — but the shared test fixture must not leak between tests).
+      { settings: FAKE_SETTINGS as any, generateTextFn: makeFakeGenerateText() as any, generateObjectFn: makeFakeGenerateObject(structuredClone(FORK_VERDICT)) as any }
+    );
+  }
+
+  it("V3: fully fork-gated + not-activated + no stage-1 dep → severity capped critical→medium (no alert)", async () => {
+    const v = await run({ "params/config.go": CONFIG_INACTIVE });
+    expect(v.affected).toBe("yes");
+    expect(v.severity).toBe("medium"); // capped down from the LLM's critical
+    const wouldAlert = v.affected === "yes" && v.confidence === "high" && ["critical", "high"].includes(v.severity);
+    expect(wouldAlert).toBe(false);
+  });
+
+  it("V5: fork ALREADY activated in the clone → NOT capped (severity stays critical)", async () => {
+    const v = await run({ "params/config.go": CONFIG_ACTIVE });
+    expect(v.severity).toBe("critical");
+  });
+
+  it("V6: activation UNKNOWN (no config in clone) → NOT capped (severity stays critical)", async () => {
+    const v = await run({ "README.md": "x" });
+    expect(v.severity).toBe("critical");
+  });
+
+  it("V4: header-mirror drift takes the stale-mirror path (stalePrimary set) → fork-gate cap skipped, stays critical", async () => {
+    const { runImpactCheck } = await import("./checker");
+    // header field-add diff → contract-drift pre-pass finds a stale mirror in the clone → critical.
+    const HEADER_DIFF =
+      "diff --git a/core/types/block.go b/core/types/block.go\n--- a/core/types/block.go\n+++ b/core/types/block.go\n" +
+      "@@ -100,3 +100,4 @@ type Header struct {\n" +
+      ' \tParentHash common.Hash `json:"parentHash"`\n' +
+      ' \tStateRoot  common.Hash `json:"stateRoot"`\n' +
+      '+\tSlotNumber *uint64     `json:"slotNumber" rlp:"optional"`\n' +
+      ' \tExtra      []byte      `json:"extraData"`\n';
+    const c = gitClone("fg-hdr-" + Math.random().toString(36).slice(2), {
+      "params/config.go": CONFIG_INACTIVE,
+      "op-service/sources/types.go":
+        "package sources\ntype RPCHeader struct {\n\tParentHash common.Hash `json:\"parentHash\"`\n\tStateRoot  common.Hash `json:\"stateRoot\"`\n\tExtra      []byte      `json:\"extraData\"`\n}\n",
+    });
+    const v = await runImpactCheck(
+      {
+        ...makeInput({
+          relationship: forkRel,
+          cloneState: { cloneDir: c.dir, commitHash: c.head, lastFetchAt: "x" },
+          upstreamPR: { title: "EIP-7843 header", body: null, diffRaw: HEADER_DIFF, diffStatus: "available" },
+        }),
+        stage1CloneStates: trusted(c),
+      } as any,
+      { settings: FAKE_SETTINGS as any, generateTextFn: makeFakeGenerateText() as any, generateObjectFn: makeFakeGenerateObject(structuredClone(FORK_VERDICT)) as any }
+    );
+    expect(v.affected).toBe("yes");
+    expect(v.severity).toBe("critical"); // stale-mirror header path, not fork-gate-capped
   });
 });
