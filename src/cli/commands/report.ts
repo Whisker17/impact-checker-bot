@@ -7,7 +7,7 @@ import { getDayPeriod, getMonthPeriod, getWeekPeriod } from "../../utils/time-wi
 import { buildDailyPromptInputForPeriod } from "../../extensions/report-generator/daily-prompt-input";
 import { renderDailyPrompt } from "../../extensions/report-generator/daily-prompt-input";
 import { DEFAULT_DAILY_PROMPT_PATH, generateDailyPromptReportForPeriod } from "../../extensions/report-generator/daily-prompt-report";
-import { buildDailyReportForPeriod } from "../../extensions/report-generator/daily";
+import { buildDailyReportForPeriod, buildDailyImpactFromDb } from "../../extensions/report-generator/daily";
 import { generateWeeklyPromptReport } from "../../extensions/report-generator/weekly-prompt-report";
 import { generateMonthlyPromptReport } from "../../extensions/report-generator/monthly-prompt-report";
 import { buildDailyPromptCard } from "../../extensions/report-generator/templates/daily-prompt-card";
@@ -414,6 +414,7 @@ async function regenerateDailyReportFromAnalyses(
     notableCount: promptReport.input.activitySummary.notableCount,
     routineCount: promptReport.input.activitySummary.routineCount,
     projects: promptReport.input.projects,
+    impact: buildDailyImpactFromDb(db, period.startUnix, period.endUnix),
   });
   const cardContent = JSON.stringify(card);
   const projectIds = JSON.stringify(promptReport.input.projects.map((g) => g.projectId));
@@ -491,6 +492,7 @@ async function buildReportCard(
         notableCount: input.activitySummary.notableCount,
         routineCount: input.activitySummary.routineCount,
         projects: input.projects,
+        impact: buildDailyImpactFromDb(db, period.startUnix, period.endUnix),
       });
       return { card, label: input.period.date, prompt };
     }
@@ -507,6 +509,7 @@ async function buildReportCard(
       notableCount: report.input.activitySummary.notableCount,
       routineCount: report.input.activitySummary.routineCount,
       projects: report.input.projects,
+      impact: buildDailyImpactFromDb(db, period.startUnix, period.endUnix),
     });
     return { card, label: report.input.period.date, usage: report.usage };
   }

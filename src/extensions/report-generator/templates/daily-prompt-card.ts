@@ -17,6 +17,26 @@ export interface DailyPromptCardInput {
   notices?: string[];
   rawNotices?: string[];
   projects?: DailyPromptCardProject[];
+  impact?: DailyPromptCardImpact;
+}
+
+export type ImpactSeverity = "critical" | "high" | "medium" | "low";
+
+export interface DailyPromptCardImpactFinding {
+  sourceProjectId: string; // e.g. ethereum/go-ethereum
+  prNumber: number;
+  targetProjectId: string; // e.g. mantle/op-geth
+  severity: ImpactSeverity;
+  summary: string | null;
+  recommendedAction: string | null; // 下游是否/如何需要 rebase·同步
+}
+
+export interface DailyPromptCardImpact {
+  checksRun: number;
+  alertsSent: number;
+  deadLettered: number;
+  budgetSkipped: number;
+  findings: DailyPromptCardImpactFinding[]; // 当日 affected='yes' 全部严重度
 }
 
 export interface DailyPromptCardProject {
@@ -56,10 +76,73 @@ function isFocusedPrSection(section: WeeklyPromptSection): boolean {
   return FOCUSED_PR_SECTION_KEYS.has(titleKey(section.title));
 }
 
+function isHighSeverity(severity: ImpactSeverity): boolean {
+  return severity === "critical" || severity === "high";
+}
+
 function resolveHeaderTemplate(input: DailyPromptCardInput): string {
+  // A confirmed high-severity downstream impact is the highest-priority signal — surface it in red.
+  if (input.impact?.findings.some((f) => isHighSeverity(f.severity))) return "red";
   if (input.directionalShiftCount > 0) return "orange";
   if (input.notableCount > 0) return "yellow";
   return "blue";
+}
+
+function impactFindingLine(finding: DailyPromptCardImpactFinding): string {
+  const url = `https://github.com/${finding.sourceProjectId}/pull/${finding.prNumber}`;
+  const link = markdownLink(`${finding.sourceProjectId}#${finding.prNumber}`, url);
+  const ball = isHighSeverity(finding.severity) ? "🚨" : "📋";
+  const summary = finding.summary ? `：${truncateSummary(finding.summary, 80)}` : "";
+  const head = `- ${ball} ${link} → ${finding.targetProjectId}（${finding.severity}）${summary}`;
+  // 下游处置建议（是否需要 rebase / 手动同步）——影响检查最核心的可执行信息。
+  const action = finding.recommendedAction?.replace(/\s+/g, " ").trim();
+  return action ? `${head}\n  ↳ 建议：${truncateSummary(action, 90)}` : head;
+}
+
+// 置顶 hero 区块：今日上游 PR 是否影响下游 Mantle 代码库（本产品最核心的信息）。
+// 无影响检查活动时返回 null，保持卡片干净。
+function buildImpactHeroElement(impact?: DailyPromptCardImpact): LarkElement | null {
+  if (!impact) return null;
+  const { checksRun, alertsSent, deadLettered, budgetSkipped, findings } = impact;
+  if (checksRun === 0 && findings.length === 0 && deadLettered === 0 && budgetSkipped === 0) {
+    return null;
+  }
+
+  const high = findings.filter((f) => isHighSeverity(f.severity));
+  const low = findings.filter((f) => !isHighSeverity(f.severity));
+
+  const lines: string[] = ["**🎯 下游影响（Mantle）**"];
+
+  if (findings.length > 0) {
+    const verdictParts = [
+      high.length > 0 ? `🚨 高危 ${high.length}` : "",
+      low.length > 0 ? `📋 低优先 ${low.length}` : "",
+    ].filter(Boolean);
+    const verdict = verdictParts.join(" · ");
+    lines.push(high.length > 0 ? `<font color='red'>${verdict}</font>` : verdict);
+
+    const ordered = [...high, ...low];
+    const maxItems = 6;
+    for (const finding of ordered.slice(0, maxItems)) {
+      lines.push(impactFindingLine(finding));
+    }
+    if (ordered.length > maxItems) {
+      lines.push(`- …等 ${ordered.length - maxItems} 条`);
+    }
+  } else if (checksRun > 0) {
+    lines.push(`✅ 今日 ${checksRun} 项检查，未发现对下游 Mantle 代码库的影响。`);
+  }
+
+  const footerParts = [`今日 ${checksRun} 检查 · ${alertsSent} 告警已推送`];
+  if (deadLettered > 0) {
+    footerParts.push(`🚨 ${deadLettered} 待处理（运行 \`redispatch --impact-check\`）`);
+  }
+  if (budgetSkipped > 0) {
+    footerParts.push(`⚠ ${budgetSkipped} 因预算暂停`);
+  }
+  lines.push(footerParts.join(" · "));
+
+  return { tag: "markdown", content: lines.join("\n") };
 }
 
 function visibleMetricLine(input: DailyPromptCardInput): string {
@@ -556,8 +639,11 @@ export function buildDailyPromptCard(input: DailyPromptCardInput): LarkCard {
       tag: "markdown",
       content: visibleMetricLine(input),
     },
-    { tag: "hr" },
   ];
+
+  const impactHero = buildImpactHeroElement(input.impact);
+  if (impactHero) elements.push(impactHero);
+  elements.push({ tag: "hr" });
 
   const sections = splitMarkdownSections(input.markdown);
   if (sections.length === 0) {
@@ -617,7 +703,7 @@ export function buildDailyPromptCard(input: DailyPromptCardInput): LarkCard {
     header: {
       title: {
         tag: "plain_text",
-        content: `Counterpart 日报 · ${input.date}`,
+        content: `上游 Repo 追踪 · 日报 · ${input.date}`,
       },
       template: resolveHeaderTemplate(input),
     },

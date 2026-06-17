@@ -96,7 +96,7 @@ base/base 主要集中在 prover API 和文档维护。
       ],
     });
 
-    expect(card.header.title.content).toBe("Counterpart 日报 · 2026-06-07");
+    expect(card.header.title.content).toBe("上游 Repo 追踪 · 日报 · 2026-06-07");
     expect(card.header.template).toBe("orange");
 
     const visibleMarkdown = card.elements
@@ -541,5 +541,103 @@ base/base 当日 PR 较多。
     expect(collapsedPanels[0]!.header.title.content).toBe("日报全文");
     expect(collapsedPanels[0]!.elements[0]!.content).toContain("**Daily output**");
     expect(collapsedPanels[0]!.elements[0]!.content).not.toContain("# Daily output");
+  });
+});
+
+describe("daily card downstream-impact hero block", () => {
+  const baseInput = {
+    date: "2026-06-07",
+    markdown: "## 总览\n无重点。\n## 全部 PR\n### base/base\n_本 repo 暂无 PR。_",
+    totalPrs: 1,
+    projectCount: 1,
+    directionalShiftCount: 0,
+    notableCount: 0,
+    routineCount: 1,
+  };
+
+  function heroContent(card: ReturnType<typeof buildDailyPromptCard>): string | undefined {
+    return card.elements.find(
+      (el): el is Extract<LarkElement, { tag: "markdown" }> =>
+        el.tag === "markdown" && el.content.includes("🎯 下游影响（Mantle）")
+    )?.content;
+  }
+
+  it("renders findings, links, severities and turns the header red on high severity", () => {
+    const card = buildDailyPromptCard({
+      ...baseInput,
+      impact: {
+        checksRun: 12,
+        alertsSent: 1,
+        deadLettered: 0,
+        budgetSkipped: 0,
+        findings: [
+          {
+            sourceProjectId: "ethereum/go-ethereum",
+            prNumber: 123,
+            targetProjectId: "mantle/op-geth",
+            severity: "critical",
+            summary: "Touches EIP-7702 auth list encoding shared with op-geth.",
+            recommendedAction: "手动同步 op-geth 内的 EIP-7702 编码镜像，否则交易解析分叉。",
+          },
+          {
+            sourceProjectId: "paradigmxyz/reth",
+            prNumber: 88,
+            targetProjectId: "mantle/mantle-reth",
+            severity: "medium",
+            summary: "Local mirror of a wire type drifts.",
+            recommendedAction: null,
+          },
+        ],
+      },
+    });
+
+    expect(card.header.template).toBe("red");
+    const hero = heroContent(card);
+    expect(hero).toBeDefined();
+    expect(hero).toContain("🚨 高危 1");
+    expect(hero).toContain("📋 低优先 1");
+    expect(hero).toContain("[ethereum/go-ethereum#123](https://github.com/ethereum/go-ethereum/pull/123)");
+    expect(hero).toContain("→ mantle/op-geth（critical）");
+    expect(hero).toContain("→ mantle/mantle-reth（medium）");
+    // 下游处置建议（是否需要 rebase/同步）必须出现
+    expect(hero).toContain("↳ 建议：手动同步 op-geth 内的 EIP-7702 编码镜像");
+    expect(hero).toContain("今日 12 检查 · 1 告警已推送");
+  });
+
+  it("shows a clean ✅ verdict when checks ran but nothing was affected", () => {
+    const card = buildDailyPromptCard({
+      ...baseInput,
+      impact: { checksRun: 8, alertsSent: 0, deadLettered: 0, budgetSkipped: 0, findings: [] },
+    });
+
+    expect(card.header.template).not.toBe("red");
+    const hero = heroContent(card);
+    expect(hero).toContain("✅ 今日 8 项检查，未发现对下游 Mantle 代码库的影响。");
+    expect(hero).toContain("今日 8 检查 · 0 告警已推送");
+  });
+
+  it("surfaces dead-letter and budget warnings in the footer", () => {
+    const card = buildDailyPromptCard({
+      ...baseInput,
+      impact: { checksRun: 3, alertsSent: 1, deadLettered: 2, budgetSkipped: 4, findings: [] },
+    });
+
+    const hero = heroContent(card);
+    expect(hero).toContain("🚨 2 待处理（运行 `redispatch --impact-check`）");
+    expect(hero).toContain("⚠ 4 因预算暂停");
+  });
+
+  it("omits the hero block entirely when there is no impact activity", () => {
+    const card = buildDailyPromptCard({
+      ...baseInput,
+      impact: { checksRun: 0, alertsSent: 0, deadLettered: 0, budgetSkipped: 0, findings: [] },
+    });
+
+    expect(heroContent(card)).toBeUndefined();
+  });
+
+  it("omits the hero block when no impact data is supplied", () => {
+    const card = buildDailyPromptCard(baseInput);
+    expect(heroContent(card)).toBeUndefined();
   });
 });

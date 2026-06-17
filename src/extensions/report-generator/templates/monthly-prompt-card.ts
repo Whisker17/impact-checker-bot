@@ -80,7 +80,7 @@ export function buildMonthlyPromptCard(input: MonthlyPromptCardInput): LarkCard 
     header: {
       title: {
         tag: "plain_text",
-        content: `Counterpart 月报 · ${input.monthLabel}`,
+        content: `上游 Repo 追踪 · 月报 · ${input.monthLabel}`,
       },
       template: "purple",
     },

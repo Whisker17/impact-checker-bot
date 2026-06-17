@@ -91,9 +91,6 @@ mock.module("../../storage/db", () => ({
 const {
   buildDailyReport,
   buildDailyReportForPeriod,
-  buildImpactCheckSummaryLine,
-  buildImpactCheckDeadLetterLine,
-  buildImpactCheckBudgetLine,
   buildImpactOpsCard,
 } = await import("./daily");
 
@@ -292,50 +289,6 @@ describe("buildDailyReportForPeriod equivalence", () => {
     expect(result.periodStartUnix).toBe(PERIOD_START);
     expect(result.periodEndUnix).toBe(PERIOD_END);
     expect(result.digest.projects).toHaveLength(0);
-  });
-});
-
-describe("impact check line builders", () => {
-  it("buildImpactCheckSummaryLine returns undefined when all counts are zero", () => {
-    expect(buildImpactCheckSummaryLine({ checksRun: 0, alertsSent: 0, deadLettered: 0, budgetSkipped: 0 })).toBeUndefined();
-  });
-
-  it("buildImpactCheckSummaryLine returns line when checksRun > 0", () => {
-    const line = buildImpactCheckSummaryLine({ checksRun: 5, alertsSent: 2, deadLettered: 1, budgetSkipped: 0 });
-    expect(line).toBeDefined();
-    expect(line).toContain("Mantle 影响检查");
-    expect(line).toContain("5 检查");
-    expect(line).toContain("2 告警");
-    expect(line).toContain("1 待处理");
-  });
-
-  it("buildImpactCheckSummaryLine returns line when only deadLettered > 0", () => {
-    const line = buildImpactCheckSummaryLine({ checksRun: 0, alertsSent: 0, deadLettered: 3, budgetSkipped: 0 });
-    expect(line).toBeDefined();
-    expect(line).toContain("0 检查");
-    expect(line).toContain("3 待处理");
-  });
-
-  it("buildImpactCheckDeadLetterLine returns undefined when count is 0", () => {
-    expect(buildImpactCheckDeadLetterLine(0)).toBeUndefined();
-  });
-
-  it("buildImpactCheckDeadLetterLine returns line with 🚨 emoji and recovery command", () => {
-    const line = buildImpactCheckDeadLetterLine(3);
-    expect(line).toBeDefined();
-    expect(line).toContain("🚨");
-    expect(line).toContain("3 条");
-    expect(line).toContain("redispatch --impact-check");
-  });
-
-  it("buildImpactCheckBudgetLine returns undefined when count is 0", () => {
-    expect(buildImpactCheckBudgetLine(0)).toBeUndefined();
-  });
-
-  it("buildImpactCheckBudgetLine returns line with count", () => {
-    const line = buildImpactCheckBudgetLine(4);
-    expect(line).toBeDefined();
-    expect(line).toContain("4 个影响检查因预算暂停");
   });
 });
 

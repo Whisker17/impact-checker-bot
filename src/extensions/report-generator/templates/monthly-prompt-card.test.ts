@@ -55,7 +55,7 @@ describe("monthly prompt Lark card", () => {
       isPartial: true,
     });
 
-    expect(card.header.title.content).toBe("Counterpart 月报 · 2026年6月");
+    expect(card.header.title.content).toBe("上游 Repo 追踪 · 月报 · 2026年6月");
     expect(card.header.template).toBe("purple");
 
     const markdownElements = card.elements.filter(

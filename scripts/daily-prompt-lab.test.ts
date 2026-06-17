@@ -287,7 +287,7 @@ describe("daily prompt lab", () => {
     expect(await readFile(join(runDir, "baseline", "output.md"), "utf-8")).toContain("# Baseline output");
     expect(await readFile(join(runDir, "focus", "output.md"), "utf-8")).toContain("# Focus output");
     const card = JSON.parse(await readFile(join(runDir, "baseline", "card.json"), "utf-8"));
-    expect(card.header.title.content).toBe("Counterpart 日报 · 2026-06-07");
+    expect(card.header.title.content).toBe("上游 Repo 追踪 · 日报 · 2026-06-07");
     expect(card.header.template).toBe("yellow");
   });
 });

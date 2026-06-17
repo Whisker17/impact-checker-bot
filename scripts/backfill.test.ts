@@ -150,7 +150,7 @@ function makeTestDeps(db: Database, overrides?: Partial<BackfillDeps>): Backfill
     generateDailyPromptReportForPeriod: defaultPromptReport,
     buildDailyPromptCard: (input) => ({
       config: { wide_screen_mode: true },
-      header: { title: { tag: "plain_text", content: `Counterpart 日报 · ${input.date}` }, template: "blue" },
+      header: { title: { tag: "plain_text", content: `上游 Repo 追踪 · 日报 · ${input.date}` }, template: "blue" },
       elements: [{ tag: "markdown", content: input.markdown }],
     }),
     writeReportFile: () => "data/reports/test.json",

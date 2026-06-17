@@ -502,7 +502,7 @@ describe("report stage", () => {
       .query<{ content: string; completeness: string }, []>("SELECT content, completeness FROM reports WHERE type = 'daily'")
       .get()!;
     const card = JSON.parse(report.content);
-    expect(card.header.title.content).toContain("Counterpart 日报");
+    expect(card.header.title.content).toContain("上游 Repo 追踪 · 日报");
     expect(card.header.title.content).not.toContain("Daily Digest");
     expect(report.content).toContain("Prompt daily overview");
     expect(report.content).toContain("Prompt summary");
@@ -771,7 +771,7 @@ describe("report stage", () => {
     const row = testDb.query<{ content: string }, []>("SELECT content FROM reports WHERE type='weekly'").get()!;
     const card = JSON.parse(row.content);
     const visibleMarkdown = card.elements.find((el: { tag: string }) => el.tag === "markdown");
-    expect(card.header.title.content).toContain("Counterpart 周报");
+    expect(card.header.title.content).toContain("上游 Repo 追踪 · 周报");
     expect(visibleMarkdown.content).toContain("**范围**");
     expect(visibleMarkdown.content).not.toContain("**优先跟进**");
     expect(visibleMarkdown.content).not.toContain("1. 检查 prover-service worker session 收敛");
@@ -1378,31 +1378,86 @@ describe("report stage", () => {
     expect(reportRow.content).toBe("null");
   });
 
-  it("StageResult impact fields from impact-check stage appear in daily card rawNotices", async () => {
+  it("persisted impact_checks for the day drive the downstream-impact hero block (findings + rebase action)", async () => {
     insertTestData(testDb);
-    const impactResult = {
-      success: true,
-      itemsProcessed: 2,
-      errors: [],
-      durationMs: 100,
-      impactChecksRun: 3,
-      impactAlertsSent: 1,
-      impactChecksSkipped: { budget: 2, quota: 0, clone_failure: 0 },
-      impactChecksExpired: 0,
-      impactAlertsDeadLettered: 1,
+    const prId = testDb.query<{ id: number }, []>("SELECT id FROM pull_requests WHERE pr_number = 1").get()!.id;
+    const checkedAt = getYesterdayStartUnix() + 3600;
+    const insertCheck = (
+      target: string,
+      fields: {
+        status?: string;
+        affected?: string;
+        severity?: string;
+        summary?: string;
+        recommendedAction?: string;
+        alertCardJson?: string;
+        alertAttemptCount?: number;
+        alertDispatchedAt?: number | null;
+      }
+    ): void => {
+      testDb.run(
+        `INSERT INTO impact_checks (pr_id, analysis_id, target_project_id, relationship, status,
+            affected, severity, summary, recommended_action, alert_card_json, alert_attempt_count,
+            alert_dispatched_at, checked_at)
+         VALUES (?, 1, ?, 'fork_of', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          prId,
+          target,
+          fields.status ?? "complete",
+          fields.affected ?? null,
+          fields.severity ?? null,
+          fields.summary ?? null,
+          fields.recommendedAction ?? null,
+          fields.alertCardJson ?? null,
+          fields.alertAttemptCount ?? 0,
+          fields.alertDispatchedAt ?? null,
+          checkedAt,
+        ]
+      );
     };
-    const ctx = {
-      stageResults: new Map([["impact-check", impactResult]]) as any,
-      reportMode: "daily" as const,
-      timezone: TZ,
-    };
+
+    // critical hit (alert dispatched) + medium hit + a budget-skipped + a dead-lettered alert.
+    insertCheck("mantle/op-geth", {
+      affected: "yes",
+      severity: "critical",
+      summary: "Touches EIP-7702 auth list encoding shared with op-geth.",
+      recommendedAction: "手动同步 op-geth 内的 EIP-7702 编码镜像，否则交易解析分叉。",
+      alertCardJson: "{}",
+      alertAttemptCount: 1,
+      alertDispatchedAt: checkedAt,
+    });
+    insertCheck("mantle/mantle-reth", {
+      affected: "yes",
+      severity: "medium",
+      summary: "Local mirror of a wire type drifts.",
+    });
+    insertCheck("mantle/op-node", { status: "skipped_budget" });
+    insertCheck("mantle/op-batcher", {
+      affected: "yes",
+      severity: "high",
+      summary: "Dead-lettered alert.",
+      alertCardJson: "{}",
+      alertAttemptCount: 5,
+      alertDispatchedAt: null,
+    });
+
+    const ctx = { stageResults: new Map(), reportMode: "daily" as const, timezone: TZ };
     await execute(ctx);
 
     const row = testDb.query<{ content: string }, []>("SELECT content FROM reports WHERE type='daily'").get()!;
     const card = JSON.parse(row.content);
-    const summaryEl = card.elements.find((e: { tag: string }) => e.tag === "markdown");
-    expect(summaryEl.content).toContain("Mantle 影响检查：今日 3 检查");
-    expect(summaryEl.content).toContain("🚨 1 条影响告警投递失败");
-    expect(summaryEl.content).toContain("⚠ 2 个影响检查因预算暂停");
+    expect(card.header.template).toBe("red"); // a critical/high finding turns the header red
+    const heroEl = card.elements.find(
+      (e: { tag: string; content?: string }) => e.tag === "markdown" && e.content?.includes("🎯 下游影响（Mantle）")
+    );
+    expect(heroEl).toBeDefined();
+    expect(heroEl.content).toContain("→ mantle/op-geth（critical）");
+    expect(heroEl.content).toContain("↳ 建议：手动同步 op-geth 内的 EIP-7702 编码镜像");
+    expect(heroEl.content).toContain("→ mantle/mantle-reth（medium）");
+    // 3 completed checks (critical + medium + dead-letter high), 1 alert dispatched,
+    // 1 dead-lettered, 1 budget-skipped — all scoped to this day's PR.
+    expect(heroEl.content).toContain("今日 3 检查 · 1 告警已推送");
+    expect(heroEl.content).toContain("🚨 1 待处理（运行 `redispatch --impact-check`）");
+    expect(heroEl.content).toContain("⚠ 1 因预算暂停");
   });
 });

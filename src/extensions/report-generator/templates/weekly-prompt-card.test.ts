@@ -63,7 +63,7 @@ describe("weekly prompt Lark card", () => {
       projectCount: 5,
     });
 
-    expect(card.header.title.content).toBe("Counterpart 周报 · 6月1日-6月7日");
+    expect(card.header.title.content).toBe("上游 Repo 追踪 · 周报 · 6月1日-6月7日");
     expect(card.header.template).toBe("purple");
 
     const visibleMarkdown = card.elements.find((el) => el.tag === "markdown") as LarkMarkdownElement;

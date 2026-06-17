@@ -218,7 +218,7 @@ export function buildWeeklyPromptCard(input: WeeklyPromptCardInput): LarkCard {
     header: {
       title: {
         tag: "plain_text",
-        content: `Counterpart 周报 · ${input.dateRange}`,
+        content: `上游 Repo 追踪 · 周报 · ${input.dateRange}`,
       },
       template: "purple",
     },

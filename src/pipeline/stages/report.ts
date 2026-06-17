@@ -4,13 +4,9 @@ import type { SyncResult } from "../../config/projects";
 import { getDb } from "../../storage/db";
 import {
   buildDailyReport,
-  buildImpactCheckSummaryLine,
-  buildImpactCheckDeadLetterLine,
-  buildImpactCheckBudgetLine,
-  buildSubThresholdDigestLine,
   buildImpactOpsCard,
+  buildDailyImpactFromDb,
 } from "../../extensions/report-generator/daily";
-import type { SubThresholdFinding } from "../../extensions/report-generator/daily";
 import { buildWeeklyPromptCard } from "../../extensions/report-generator/templates/weekly-prompt-card";
 import { generateWeeklyPromptReport } from "../../extensions/report-generator/weekly-prompt-report";
 import { buildMonthlyPromptCard } from "../../extensions/report-generator/templates/monthly-prompt-card";
@@ -218,35 +214,11 @@ export async function execute(ctx: PipelineContext): Promise<StageResult> {
 
   const notices = [combinedNote, reportData.budgetLine].filter((line): line is string => Boolean(line));
 
-  const impactCheckResult = ctx.stageResults.get("impact-check");
-  const impactSummaryLine = buildImpactCheckSummaryLine({
-    checksRun: impactCheckResult?.impactChecksRun ?? 0,
-    alertsSent: impactCheckResult?.impactAlertsSent ?? 0,
-    deadLettered: impactCheckResult?.impactAlertsDeadLettered ?? 0,
-    budgetSkipped: impactCheckResult?.impactChecksSkipped?.budget ?? 0,
-  });
-  const impactDeadLetterLine = buildImpactCheckDeadLetterLine(impactCheckResult?.impactAlertsDeadLettered ?? 0);
-  const impactBudgetLine = buildImpactCheckBudgetLine(impactCheckResult?.impactChecksSkipped?.budget ?? 0);
-
-  // Sub-threshold findings (affected=yes but severity medium/low): recorded, not pushed —
-  // digested here for the day's merged PRs. See impact-alert-severity-bar.
-  const subThresholdFindings = db
-    .query<SubThresholdFinding, [number, number]>(
-      `SELECT pr.project_id AS sourceProjectId, pr.pr_number AS prNumber,
-              ic.target_project_id AS targetProjectId, ic.severity AS severity, ic.summary AS summary
-       FROM impact_checks ic
-       JOIN pull_requests pr ON ic.pr_id = pr.id
-       WHERE ic.status = 'complete' AND ic.affected = 'yes'
-         AND ic.severity IN ('medium','low')
-         AND pr.merged_at >= ? AND pr.merged_at < ?
-       ORDER BY CASE ic.severity WHEN 'medium' THEN 0 ELSE 1 END, pr.merged_at DESC`
-    )
-    .all(reportData.periodStartUnix, reportData.periodEndUnix);
-  const impactSubThresholdLine = buildSubThresholdDigestLine(subThresholdFindings);
-
-  const rawNotices = [impactSummaryLine, impactDeadLetterLine, impactBudgetLine, impactSubThresholdLine].filter(
-    (l): l is string => Boolean(l)
-  );
+  // The daily downstream-impact hero block is derived entirely from persisted impact_checks
+  // scoped to THIS day's merged PRs (critical/high → 🚨; medium/low → 📋, with rebase/sync
+  // action). Day-scoped so "今日 N 检查" is honest, and so a re-sent card matches the live one.
+  // See impact-alert-severity-bar.
+  const impact = buildDailyImpactFromDb(db, reportData.periodStartUnix, reportData.periodEndUnix);
 
   const finalCard = buildDailyPromptCard({
     date: promptReport.input.period.date,
@@ -258,7 +230,7 @@ export async function execute(ctx: PipelineContext): Promise<StageResult> {
     routineCount: promptReport.input.activitySummary.routineCount,
     projects: promptReport.input.projects,
     notices,
-    rawNotices,
+    impact,
   });
   const cards = [finalCard];
   const cardContent = JSON.stringify(finalCard);

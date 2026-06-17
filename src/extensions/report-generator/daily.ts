@@ -1,8 +1,13 @@
+import type { Database } from "bun:sqlite";
 import { getDb } from "../../storage/db";
 import type { ProjectAnalysis, GroupedAnalyses } from "./report-data";
 import { buildPrHtmlUrl } from "./report-data";
 import { getBudgetStatus } from "../../utils/budget-tracker";
 import { getYesterdayPeriod } from "../../utils/time-window";
+import type {
+  DailyPromptCardImpact,
+  ImpactSeverity,
+} from "./templates/daily-prompt-card";
 
 interface AnalysisRow {
   id: number;
@@ -177,57 +182,82 @@ export function buildDailyReport(timezone: string, now?: Date): DailyReportData 
   return buildDailyReportForPeriod(startUnix, endUnix);
 }
 
-export interface ImpactCheckStats {
-  checksRun: number;
-  alertsSent: number;
-  deadLettered: number;
-  budgetSkipped: number;
-}
-
-export function buildImpactCheckSummaryLine(stats: ImpactCheckStats): string | undefined {
-  const { checksRun, alertsSent, deadLettered } = stats;
-  if (checksRun === 0 && alertsSent === 0 && deadLettered === 0) return undefined;
-  return `Mantle 影响检查：今日 ${checksRun} 检查 / ${alertsSent} 告警 / ${deadLettered} 待处理`;
-}
-
-export function buildImpactCheckDeadLetterLine(deadLettered: number): string | undefined {
-  if (deadLettered === 0) return undefined;
-  return `🚨 ${deadLettered} 条影响告警投递失败已停止重试，运行 \`redispatch --impact-check\` 恢复`;
-}
-
-export function buildImpactCheckBudgetLine(budgetSkipped: number): string | undefined {
-  if (budgetSkipped === 0) return undefined;
-  return `⚠ ${budgetSkipped} 个影响检查因预算暂停`;
-}
-
-// Sub-threshold impact findings: affected=yes but severity medium/low — real divergence
-// that does NOT threaten the target's runtime/compatibility, so it is recorded and digested
-// here rather than pushed as a 🚨 alert. See impact-alert-severity-bar.
-export interface SubThresholdFinding {
+// One affected=yes impact-check finding for a day's merged PR. Rendered into the daily
+// downstream-impact hero block (see buildImpactHeroElement in daily-prompt-card.ts).
+export interface ImpactFinding {
   sourceProjectId: string;
   prNumber: number;
   targetProjectId: string;
-  severity: string;
+  severity: string | null;
   summary: string | null;
+  recommendedAction: string | null;
 }
 
-export function buildSubThresholdDigestLine(
-  findings: SubThresholdFinding[],
-  maxItems = 5
-): string | undefined {
-  if (findings.length === 0) return undefined;
-  const lines = [`📋 低优先分歧 ${findings.length} 条（已记录，未告警）：`];
-  for (const f of findings.slice(0, maxItems)) {
-    const url = `https://github.com/${f.sourceProjectId}/pull/${f.prNumber}`;
-    const oneLineSummary = (f.summary ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
-    lines.push(
-      `• [${f.sourceProjectId}#${f.prNumber}](${url}) → ${f.targetProjectId}（${f.severity}）${oneLineSummary ? "：" + oneLineSummary : ""}`
-    );
-  }
-  if (findings.length > maxItems) {
-    lines.push(`• …等 ${findings.length - maxItems} 条`);
-  }
-  return lines.join("\n");
+// All affected=yes findings for the period's merged PRs, ordered critical → low.
+// Shared by the pipeline report stage and the CLI re-send path so both render the same hero.
+export function buildDailyImpactFindings(
+  db: Database,
+  startUnix: number,
+  endUnix: number
+): ImpactFinding[] {
+  return db
+    .query<ImpactFinding, [number, number]>(
+      `SELECT pr.project_id AS sourceProjectId, pr.pr_number AS prNumber,
+              ic.target_project_id AS targetProjectId, ic.severity AS severity,
+              ic.summary AS summary, ic.recommended_action AS recommendedAction
+       FROM impact_checks ic
+       JOIN pull_requests pr ON ic.pr_id = pr.id
+       WHERE ic.status = 'complete' AND ic.affected = 'yes'
+         AND pr.merged_at >= ? AND pr.merged_at < ?
+       ORDER BY CASE ic.severity
+                  WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3
+                END, pr.merged_at DESC`
+    )
+    .all(startUnix, endUnix);
+}
+
+function toImpactFinding(row: ImpactFinding): DailyPromptCardImpact["findings"][number] {
+  return {
+    sourceProjectId: row.sourceProjectId,
+    prNumber: row.prNumber,
+    targetProjectId: row.targetProjectId,
+    severity: (row.severity ?? "low") as ImpactSeverity,
+    summary: row.summary,
+    recommendedAction: row.recommendedAction,
+  };
+}
+
+// Reconstruct the full downstream-impact hero payload from persisted data alone (no live
+// stage result). Used by the CLI `report send`/redispatch path so a re-sent card keeps the hero.
+export function buildDailyImpactFromDb(
+  db: Database,
+  startUnix: number,
+  endUnix: number
+): DailyPromptCardImpact {
+  const counts = db
+    .query<
+      { checksRun: number; alertsSent: number; deadLettered: number; budgetSkipped: number },
+      [number, number]
+    >(
+      `SELECT
+         SUM(CASE WHEN ic.status = 'complete' THEN 1 ELSE 0 END) AS checksRun,
+         SUM(CASE WHEN ic.alert_dispatched_at IS NOT NULL THEN 1 ELSE 0 END) AS alertsSent,
+         SUM(CASE WHEN ic.alert_card_json IS NOT NULL AND ic.alert_dispatched_at IS NULL
+                   AND ic.alert_attempt_count >= 5 THEN 1 ELSE 0 END) AS deadLettered,
+         SUM(CASE WHEN ic.status = 'skipped_budget' THEN 1 ELSE 0 END) AS budgetSkipped
+       FROM impact_checks ic
+       JOIN pull_requests pr ON ic.pr_id = pr.id
+       WHERE pr.merged_at >= ? AND pr.merged_at < ?`
+    )
+    .get(startUnix, endUnix);
+
+  return {
+    checksRun: counts?.checksRun ?? 0,
+    alertsSent: counts?.alertsSent ?? 0,
+    deadLettered: counts?.deadLettered ?? 0,
+    budgetSkipped: counts?.budgetSkipped ?? 0,
+    findings: buildDailyImpactFindings(db, startUnix, endUnix).map(toImpactFinding),
+  };
 }
 
 export function buildImpactOpsCard(deadLetterCount: number, recentCheckIds: number[]): object {
